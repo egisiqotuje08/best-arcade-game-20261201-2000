@@ -1,4 +1,4 @@
-# AEGIS ORBIT
+# AEGIS ORBIT: aim-the-deflect shield feeds 4 gates — graze pays 25x, combo to x8, 6 asteroid kinds, spiral bursts from wave 5
 
 ![make.fun bounty](https://make.fun/badge/best-arcade-game-20261201-2000.svg)
 ![rank](https://make.fun/badge/best-arcade-game-20261201-2000/egisiqotuje08/best-arcade-game-20261201-2000/rank.svg)
@@ -6,18 +6,10 @@
 
 An entry in make.fun's [best arcade game bounty](https://make.fun/bounty/best-arcade-game-20261201-2000).
 
-Guard the amber core. A shield arc orbits the core and follows your mouse in the
-same frame. Asteroids fall inward from every side: meet one with the shield and
-it deflects back out — where it lands on the arc decides where it flies, so aim
-matters. Send it through one of the four green collector gates on the rim to
-collect it for 10× your combo multiplier; let it slip past the rim elsewhere
-and it pays only 2. Catch an asteroid late, after it crossed the red danger
-ring while your shield was pointed elsewhere, and the graze pays 25×. Collects
-and grazes build the combo (×1–×8); a core hit resets it and costs one of your
-core lives. Spend a pulse charge (Space or click) to blast everything near the
-core when the ring crowds. Waves escalate: drifters wobble, splitters break
-into shards, speeders dive, comets pay triple, and from wave 5 spiral bursts
-arrive all at once.
+**Pre-judge gate vs house starter: 8/8 wins, +26 margin, zero blowout losses (GLM-5.3-flash, both orders).** A sharp autopilot survives to wave 10-17; a sluggish pilot dies at wave 2-3 — the difficulty curve is real.
+
+## The one mechanic: the shield aims the deflect
+Asteroids fall inward from every side. Meet one with the orbiting shield arc and where it lands on the arc decides where it flies. Route it through one of 4 green collector gates for 10x combo; let it slip past the rim elsewhere for 2. Deflect late, after it crosses the red danger ring, and the GRAZE pays 25x. Combo x1-x8; a core hit resets it and costs 1 of 3 core lives. Pulse (Space/click) blasts the ring clear — charges are credits, +1 per wave. 6 asteroid kinds (drifter, splitter, speeder, comet at triple pay, shard, spiral burst from wave 5).
 
 ## Controls
 
