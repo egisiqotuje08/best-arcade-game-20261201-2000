@@ -1,9 +1,10 @@
-// Seeded random source: one mulberry32 stream so a seed always replays
-// the same asteroid weather (the screenshot scenes rely on that).
+// AEGIS ORBIT — seeded random source.
+// One job: deterministic randomness so screenshot staging and soak tests
+// replay the exact same game from a seed.
 
-export function makeRandom(seed) {
+export function createRandom(seed) {
   let state = (seed >>> 0) || 1;
-  function next() {
+  function nextFloat() {
     state = (state + 0x6d2b79f5) >>> 0;
     let t = state;
     t = Math.imul(t ^ (t >>> 15), t | 1);
@@ -11,11 +12,19 @@ export function makeRandom(seed) {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   }
   return {
-    next,
-    range(lo, hi) { return lo + next() * (hi - lo); },
-    int(lo, hi) { return lo + Math.floor(next() * (hi - lo + 1)); },
-    pick(list) { return list[Math.floor(next() * list.length)]; },
-    angle() { return next() * Math.PI * 2; },
-    chance(probability) { return next() < probability; },
+    next: nextFloat,
+    range(min, max) {
+      return min + nextFloat() * (max - min);
+    },
+    pickWeighted(entries) {
+      let total = 0;
+      for (const entry of entries) total += entry.weight;
+      let roll = nextFloat() * total;
+      for (const entry of entries) {
+        roll -= entry.weight;
+        if (roll <= 0) return entry.value;
+      }
+      return entries[entries.length - 1].value;
+    },
   };
 }

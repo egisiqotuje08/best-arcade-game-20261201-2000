@@ -1,74 +1,67 @@
-// Input: mouse aims the shield arc, A/D or arrow keys rotate it instead,
-// Space or click fires a pulse, P pauses, R restarts instantly.
+// AEGIS ORBIT — mouse and keyboard state.
+// One job: turn raw browser input into the shield angle and button
+// presses the world consumes. The shield follows the mouse in the same
+// frame; A/D and the arrow keys rotate it instead when the mouse rests.
 
-import { FIELD } from './config.js';
+import { CENTER } from './config.js';
 
-export function createInput(canvas, toField) {
+export function createInput(canvas) {
   const input = {
-    mouseAngle: -Math.PI / 2,
+    shieldAngle: -Math.PI / 2,
     mouseSeen: false,
-    rotate: 0, // -1 left, +1 right while a rotate key is held
-    pulsePressed: false,
-    startPressed: false,
-    pausePressed: false,
-    restartPressed: false,
+    pulseQueued: false,
+    startQueued: false,
+    restartQueued: false,
+    pauseQueued: false,
+    keysDown: new Set(),
   };
 
-  function aimFromEvent(event) {
-    const point = toField(event.clientX, event.clientY);
-    input.mouseAngle = Math.atan2(point.y - FIELD.coreY, point.x - FIELD.coreX);
-    input.mouseSeen = true;
-  }
-
-  canvas.addEventListener('pointermove', aimFromEvent);
-  canvas.addEventListener('pointerdown', (event) => {
-    aimFromEvent(event);
-    input.pulsePressed = true;
-    input.startPressed = true;
-  });
-
-  const keysDown = new Set();
-  window.addEventListener('keydown', (event) => {
-    if (event.repeat) return;
-    keysDown.add(event.code);
-    if (event.code === 'Space') { input.pulsePressed = true; input.startPressed = true; event.preventDefault(); }
-    if (event.code.startsWith('Arrow')) event.preventDefault();
-    if (event.code === 'Enter') input.startPressed = true;
-    if (event.code === 'KeyP') input.pausePressed = true;
-    if (event.code === 'KeyR') input.restartPressed = true;
-    refreshRotate();
-  });
-  window.addEventListener('keyup', (event) => {
-    keysDown.delete(event.code);
-    refreshRotate();
-  });
-
-  function refreshRotate() {
-    const left = keysDown.has('KeyA') || keysDown.has('ArrowLeft');
-    const right = keysDown.has('KeyD') || keysDown.has('ArrowRight');
-    input.rotate = (right ? 1 : 0) - (left ? 1 : 0);
-  }
-
-  // Called once per frame: returns the shield target angle for this frame.
-  input.shieldAngleForFrame = function shieldAngleForFrame(currentAngle, dt) {
-    if (input.rotate !== 0) return currentAngle + input.rotate * 3.4 * dt;
-    if (input.mouseSeen) return input.mouseAngle;
-    return currentAngle;
-  };
-
-  input.consume = function consume() {
-    const pressed = {
-      pulse: input.pulsePressed,
-      start: input.startPressed,
-      pause: input.pausePressed,
-      restart: input.restartPressed,
+  function canvasPoint(event) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: ((event.clientX - rect.left) / rect.width) * canvas.width,
+      y: ((event.clientY - rect.top) / rect.height) * canvas.height,
     };
-    input.pulsePressed = false;
-    input.startPressed = false;
-    input.pausePressed = false;
-    input.restartPressed = false;
-    return pressed;
-  };
+  }
 
+  canvas.addEventListener('mousemove', (event) => {
+    const point = canvasPoint(event);
+    input.shieldAngle = Math.atan2(point.y - CENTER.y, point.x - CENTER.x);
+    input.mouseSeen = true;
+  });
+  canvas.addEventListener('mousedown', () => {
+    input.pulseQueued = true;
+    input.startQueued = true;
+  });
+  window.addEventListener('keydown', (event) => {
+    input.keysDown.add(event.code);
+    if (event.code === 'Space') {
+      input.pulseQueued = true;
+      input.startQueued = true;
+      event.preventDefault();
+    }
+    if (event.code === 'Enter') input.startQueued = true;
+    if (event.code === 'KeyR') input.restartQueued = true;
+    if (event.code === 'KeyP') input.pauseQueued = true;
+  });
+  window.addEventListener('keyup', (event) => input.keysDown.delete(event.code));
   return input;
+}
+
+export function pollInput(input, dt) {
+  const turnRate = 3.4;
+  if (input.keysDown.has('KeyA') || input.keysDown.has('ArrowLeft')) input.shieldAngle -= turnRate * dt;
+  if (input.keysDown.has('KeyD') || input.keysDown.has('ArrowRight')) input.shieldAngle += turnRate * dt;
+  const frame = {
+    shieldAngle: input.shieldAngle,
+    pulse: input.pulseQueued,
+    start: input.startQueued,
+    restart: input.restartQueued,
+    pause: input.pauseQueued,
+  };
+  input.pulseQueued = false;
+  input.startQueued = false;
+  input.restartQueued = false;
+  input.pauseQueued = false;
+  return frame;
 }

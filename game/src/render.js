@@ -1,387 +1,416 @@
-// Rendering: the neon orbit arena, bold polygon sprites, the arcade HUD
-// (score up top, core lives and pulse credits in the corners, wave number),
-// the title panel and the game-over panel with the final score.
+// AEGIS ORBIT — canvas drawing: arena, sprites, HUD and panels.
+// One job: draw the world state so a screenshot reads as a complete
+// arcade game at a glance — score at the top, core lives in a corner,
+// wave number, pulse credits, and a game over with the final score.
 
-import { FIELD, PALETTE, KINDS } from './config.js';
-import { angleDiff } from './world.js';
+import { ARENA, ASTEROID_KINDS, CENTER, COLORS, GATES, RULES, VIEW, waveQuota } from './config.js';
+import { pulseRingRadius, shakeOffset } from './fx.js';
 
-function makeStarfield() {
-  const stars = [];
-  let s = 1234567;
-  const rand = () => { s = (s * 1103515245 + 12345) & 0x7fffffff; return s / 0x7fffffff; };
-  for (let i = 0; i < 150; i++) {
-    stars.push({ x: rand() * FIELD.width, y: rand() * FIELD.height, r: 0.6 + rand() * 1.7, a: 0.25 + rand() * 0.6 });
-  }
-  return stars;
-}
-
-export function createRenderer(canvas) {
-  const ctx = canvas.getContext('2d');
-  const stars = makeStarfield();
-
-  function drawBackground() {
-    ctx.fillStyle = PALETTE.background;
-    ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-    for (const star of stars) {
-      ctx.globalAlpha = star.a;
-      ctx.fillStyle = '#cfe0ff';
-      ctx.beginPath();
-      ctx.arc(star.x, star.y, star.r, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.globalAlpha = 1;
-  }
-
-  function drawArena(world) {
-    const { coreX, coreY } = FIELD;
-    // Orbit guide rings.
-    ctx.strokeStyle = PALETTE.arenaRing;
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.arc(coreX, coreY, FIELD.shieldRadius, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.strokeStyle = PALETTE.rimRing;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(coreX, coreY, FIELD.rimRadius, 0, Math.PI * 2);
-    ctx.stroke();
-    // The red danger ring: deflect inside it late and the graze pays.
-    ctx.strokeStyle = PALETTE.dangerRing;
-    ctx.lineWidth = 2;
-    ctx.setLineDash([10, 8]);
-    ctx.beginPath();
-    ctx.arc(coreX, coreY, FIELD.dangerRadius, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    // Name the graze ring so the risk zone reads at a glance.
-    ctx.font = 'bold 12px system-ui, sans-serif';
-    ctx.fillStyle = 'rgba(255,107,107,0.85)';
-    ctx.textAlign = 'right';
-    ctx.fillText('GRAZE RING', coreX - FIELD.dangerRadius - 12, coreY - 118);
-    // Four green collector gates on the rim.
-    for (const gate of FIELD.gateAngles) {
-      ctx.strokeStyle = PALETTE.gateGlow;
-      ctx.lineWidth = 17;
-      ctx.beginPath();
-      ctx.arc(coreX, coreY, FIELD.rimRadius, gate - FIELD.gateHalfArc, gate + FIELD.gateHalfArc);
-      ctx.stroke();
-      ctx.strokeStyle = PALETTE.gate;
-      ctx.lineWidth = 8;
-      ctx.beginPath();
-      ctx.arc(coreX, coreY, FIELD.rimRadius, gate - FIELD.gateHalfArc, gate + FIELD.gateHalfArc);
-      ctx.stroke();
-      const gx = coreX + Math.cos(gate) * FIELD.rimRadius;
-      const gy = coreY + Math.sin(gate) * FIELD.rimRadius;
-      ctx.fillStyle = PALETTE.gate;
-      ctx.beginPath();
-      ctx.arc(gx, gy, 5, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    // Aim guide: where a rock met at the shield centre would fly.
-    if (world.state === 'playing') {
-      ctx.strokeStyle = 'rgba(63,212,255,0.18)';
-      ctx.lineWidth = 2;
-      ctx.setLineDash([4, 7]);
-      ctx.beginPath();
-      ctx.moveTo(coreX + Math.cos(world.shieldAngle) * (FIELD.shieldRadius + 14), coreY + Math.sin(world.shieldAngle) * (FIELD.shieldRadius + 14));
-      ctx.lineTo(coreX + Math.cos(world.shieldAngle) * FIELD.rimRadius, coreY + Math.sin(world.shieldAngle) * FIELD.rimRadius);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
-  }
-
-  function drawCore(world) {
-    const { coreX, coreY } = FIELD;
-    const pulse = 1 + Math.sin(world.time * 3.2) * 0.05;
-    const r = FIELD.coreRadius * pulse;
-    const glow = ctx.createRadialGradient(coreX, coreY, 2, coreX, coreY, 70);
-    glow.addColorStop(0, 'rgba(255,176,46,0.4)');
-    glow.addColorStop(1, 'rgba(255,176,46,0)');
-    ctx.fillStyle = glow;
-    ctx.beginPath();
-    ctx.arc(coreX, coreY, 70, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.beginPath();
-    for (let i = 0; i < 6; i++) {
-      const a = (i / 6) * Math.PI * 2 + world.time * 0.25;
-      const x = coreX + Math.cos(a) * r;
-      const y = coreY + Math.sin(a) * r;
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    }
-    ctx.closePath();
-    ctx.fillStyle = PALETTE.core;
-    ctx.fill();
-    ctx.strokeStyle = PALETTE.coreEdge;
-    ctx.lineWidth = 3;
-    ctx.stroke();
-    ctx.fillStyle = '#fff3d6';
-    ctx.beginPath();
-    ctx.arc(coreX, coreY, 8, 0, Math.PI * 2);
-    ctx.fill();
-    if (world.invulnerableFor > 0) {
-      ctx.globalAlpha = 0.5 + Math.sin(world.time * 22) * 0.3;
-      ctx.strokeStyle = PALETTE.text;
-      ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      ctx.arc(coreX, coreY, r + 13, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-    }
-  }
-
-  function drawShield(world) {
-    const { coreX, coreY } = FIELD;
-    ctx.strokeStyle = PALETTE.shieldGlow;
-    ctx.lineWidth = 20;
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.arc(coreX, coreY, FIELD.shieldRadius, world.shieldAngle - FIELD.shieldHalfArc, world.shieldAngle + FIELD.shieldHalfArc);
-    ctx.stroke();
-    ctx.strokeStyle = PALETTE.shield;
-    ctx.lineWidth = 9;
-    ctx.beginPath();
-    ctx.arc(coreX, coreY, FIELD.shieldRadius, world.shieldAngle - FIELD.shieldHalfArc, world.shieldAngle + FIELD.shieldHalfArc);
-    ctx.stroke();
-    ctx.strokeStyle = '#dff7ff';
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.arc(coreX, coreY, FIELD.shieldRadius, world.shieldAngle - FIELD.shieldHalfArc * 0.55, world.shieldAngle + FIELD.shieldHalfArc * 0.55);
-    ctx.stroke();
-  }
-
-  function drawAsteroid(rock, isNearest) {
-    const spec = KINDS[rock.kind];
-    // Trail behind fast movers.
-    if (rock.trail.length > 3) {
-      ctx.strokeStyle = rock.kind === 'comet' ? 'rgba(255,233,138,0.55)' : 'rgba(160,180,215,0.3)';
-      ctx.lineWidth = rock.kind === 'comet' ? 4 : 2.5;
-      ctx.beginPath();
-      ctx.moveTo(rock.trail[0], rock.trail[1]);
-      for (let i = 2; i < rock.trail.length; i += 2) ctx.lineTo(rock.trail[i], rock.trail[i + 1]);
-      ctx.lineTo(rock.x, rock.y);
-      ctx.stroke();
-    }
-    ctx.beginPath();
-    for (let i = 0; i < spec.sides; i++) {
-      const a = rock.rotation + (i / spec.sides) * Math.PI * 2;
-      const wobble = 1 + Math.sin(i * 2.7 + rock.wobblePhase) * 0.14;
-      const x = rock.x + Math.cos(a) * rock.radius * wobble;
-      const y = rock.y + Math.sin(a) * rock.radius * wobble;
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    }
-    ctx.closePath();
-    ctx.fillStyle = spec.color;
-    ctx.fill();
-    ctx.strokeStyle = spec.edge;
-    ctx.lineWidth = 2.5;
-    ctx.stroke();
-    if (rock.deflected) {
-      ctx.strokeStyle = 'rgba(55,224,139,0.75)';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(rock.x, rock.y, rock.radius + 4, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-    if (isNearest) {
-      // Keep the eye on the nearest threat: a red bracket around it.
-      ctx.strokeStyle = PALETTE.dangerText;
-      ctx.lineWidth = 2.5;
-      const b = rock.radius + 9;
-      const c = 8;
-      for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
-        ctx.beginPath();
-        ctx.moveTo(rock.x + sx * b, rock.y + sy * b - sy * c);
-        ctx.lineTo(rock.x + sx * b, rock.y + sy * b);
-        ctx.lineTo(rock.x + sx * b - sx * c, rock.y + sy * b);
-        ctx.stroke();
-      }
-    }
-  }
-
-  function drawHud(world) {
-    ctx.textBaseline = 'top';
-    // Score, big at the top centre, with the combo multiplier under it.
-    ctx.textAlign = 'center';
-    ctx.font = 'bold 38px system-ui, sans-serif';
-    ctx.fillStyle = PALETTE.text;
-    ctx.fillText(String(world.score).padStart(6, '0'), FIELD.width / 2, 14);
-    ctx.font = 'bold 20px system-ui, sans-serif';
-    ctx.fillStyle = world.multiplier > 1 ? PALETTE.goldText : PALETTE.dimText;
-    ctx.fillText('x' + world.multiplier + ' COMBO', FIELD.width / 2, 58);
-    ctx.font = '600 13px system-ui, sans-serif';
-    ctx.fillStyle = PALETTE.dimText;
-    ctx.fillText('SCORE', FIELD.width / 2, 82);
-
-    // Core lives, top-left corner.
-    ctx.textAlign = 'left';
-    ctx.font = 'bold 15px system-ui, sans-serif';
-    ctx.fillStyle = PALETTE.dimText;
-    ctx.fillText('CORE', 22, 16);
-    for (let i = 0; i < 5; i++) {
-      const x = 30 + i * 26;
-      const y = 52;
-      ctx.beginPath();
-      for (let k = 0; k < 6; k++) {
-        const a = (k / 6) * Math.PI * 2;
-        const px = x + Math.cos(a) * 9;
-        const py = y + Math.sin(a) * 9;
-        if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-      }
-      ctx.closePath();
-      if (i < world.lives) { ctx.fillStyle = PALETTE.core; ctx.fill(); }
-      ctx.strokeStyle = PALETTE.coreEdge;
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
-    }
-
-    // Wave number and best score, top-right corner.
-    ctx.textAlign = 'right';
-    ctx.font = 'bold 26px system-ui, sans-serif';
-    ctx.fillStyle = PALETTE.text;
-    ctx.fillText('WAVE ' + world.wave, FIELD.width - 22, 14);
-    ctx.font = '600 15px system-ui, sans-serif';
-    ctx.fillStyle = PALETTE.dimText;
-    ctx.fillText('BEST ' + String(world.best).padStart(6, '0'), FIELD.width - 22, 46);
-    const quota = 8 + 4 * (world.wave - 1);
-    ctx.fillText('ROCKS ' + Math.min(world.resolvedThisWave, quota) + '/' + quota, FIELD.width - 22, 66);
-
-    // Pulse credits, bottom-left corner.
-    ctx.textAlign = 'left';
-    ctx.font = 'bold 15px system-ui, sans-serif';
-    ctx.fillStyle = PALETTE.dimText;
-    ctx.fillText('PULSE', 22, FIELD.height - 58);
-    for (let i = 0; i < 5; i++) {
-      const x = 30 + i * 24;
-      const y = FIELD.height - 26;
-      ctx.beginPath();
-      ctx.moveTo(x, y - 9);
-      ctx.lineTo(x + 8, y);
-      ctx.lineTo(x, y + 9);
-      ctx.lineTo(x - 8, y);
-      ctx.closePath();
-      if (i < world.pulseCharges) { ctx.fillStyle = PALETTE.shield; ctx.fill(); }
-      ctx.strokeStyle = PALETTE.shield;
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
-    }
-    ctx.font = '600 12px system-ui, sans-serif';
-    ctx.fillStyle = PALETTE.dimText;
-    ctx.fillText('SPACE / CLICK', 22, FIELD.height - 86);
-
-    // Controls hint, bottom-right.
-    ctx.textAlign = 'right';
-    ctx.fillText('MOUSE AIM · P PAUSE · R RESTART', FIELD.width - 22, FIELD.height - 30);
-    ctx.textBaseline = 'alphabetic';
-  }
-
-  function drawBanner(world) {
-    if (world.bannerFor <= 0) return;
-    const alpha = Math.min(1, world.bannerFor / 0.5);
-    ctx.globalAlpha = alpha;
-    ctx.textAlign = 'center';
-    ctx.font = 'bold 54px system-ui, sans-serif';
-    ctx.fillStyle = PALETTE.text;
-    ctx.fillText(world.bannerText, FIELD.width / 2, FIELD.coreY - 190);
-    ctx.globalAlpha = 1;
-  }
-
-  function panel(x, y, w, h) {
-    ctx.fillStyle = 'rgba(8,13,26,0.95)';
-    ctx.strokeStyle = 'rgba(120,180,255,0.5)';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.roundRect(x, y, w, h, 14);
-    ctx.fill();
-    ctx.stroke();
-  }
-
-  function drawTitle(world) {
-    panel(FIELD.width / 2 - 330, 150, 660, 400);
-    ctx.textAlign = 'center';
-    ctx.font = 'bold 62px system-ui, sans-serif';
-    ctx.fillStyle = PALETTE.shield;
-    ctx.fillText('AEGIS ORBIT', FIELD.width / 2, 238);
-    ctx.font = '600 20px system-ui, sans-serif';
-    ctx.fillStyle = PALETTE.text;
-    ctx.fillText('Guard the core. Meet a rock with the shield to deflect it out —', FIELD.width / 2, 292);
-    ctx.fillText('where it lands on the arc decides where it flies.', FIELD.width / 2, 320);
-    ctx.fillStyle = PALETTE.gate;
-    ctx.fillText('Send it through a green gate to collect 10x your combo.', FIELD.width / 2, 356);
-    ctx.fillStyle = PALETTE.goldText;
-    ctx.fillText('Deflect late, inside the red ring, and the GRAZE pays 25x.', FIELD.width / 2, 384);
-    ctx.font = '600 17px system-ui, sans-serif';
-    ctx.fillStyle = PALETTE.dimText;
-    ctx.fillText('Mouse aims the shield · Space / click = pulse blast · P pause · R restart', FIELD.width / 2, 430);
-    ctx.font = 'bold 24px system-ui, sans-serif';
-    ctx.fillStyle = PALETTE.text;
-    const blink = Math.sin(world.time * 4) > -0.2;
-    if (blink) ctx.fillText('CLICK OR PRESS SPACE TO START', FIELD.width / 2, 492);
-  }
-
-  function drawGameOver(world) {
-    panel(FIELD.width / 2 - 300, 170, 600, 360);
-    ctx.textAlign = 'center';
-    ctx.font = 'bold 58px system-ui, sans-serif';
-    ctx.fillStyle = PALETTE.dangerText;
-    ctx.fillText('GAME OVER', FIELD.width / 2, 252);
-    ctx.font = '600 17px system-ui, sans-serif';
-    ctx.fillStyle = PALETTE.dimText;
-    ctx.fillText('The core fell: ' + world.deathReason + '.', FIELD.width / 2, 292);
-    ctx.font = 'bold 30px system-ui, sans-serif';
-    ctx.fillStyle = PALETTE.text;
-    ctx.fillText('FINAL SCORE  ' + String(world.score).padStart(6, '0'), FIELD.width / 2, 348);
-    ctx.font = '600 21px system-ui, sans-serif';
-    ctx.fillText('WAVE REACHED  ' + world.wave, FIELD.width / 2, 392);
-    ctx.fillText('BEST  ' + String(world.best).padStart(6, '0'), FIELD.width / 2, 426);
-    ctx.font = '600 16px system-ui, sans-serif';
-    ctx.fillStyle = PALETTE.dimText;
-    ctx.fillText(world.collectsTotal + ' collected · ' + world.grazesTotal + ' grazes · ' + world.deflectsTotal + ' deflects', FIELD.width / 2, 462);
-    ctx.font = 'bold 21px system-ui, sans-serif';
-    ctx.fillStyle = PALETTE.text;
-    ctx.fillText('PRESS R OR CLICK TO PLAY AGAIN', FIELD.width / 2, 504);
-  }
-
-  function drawPaused() {
-    ctx.textAlign = 'center';
-    ctx.font = 'bold 44px system-ui, sans-serif';
-    ctx.fillStyle = PALETTE.text;
-    ctx.fillText('PAUSED', FIELD.width / 2, FIELD.coreY - 60);
-    ctx.font = '600 18px system-ui, sans-serif';
-    ctx.fillStyle = PALETTE.dimText;
-    ctx.fillText('Press P to resume', FIELD.width / 2, FIELD.coreY - 24);
-  }
-
-  function nearestThreat(world) {
-    let best = null;
-    let bestDist = Infinity;
-    for (const rock of world.asteroids) {
-      if (rock.deflected) continue;
-      const dist = Math.hypot(rock.x - FIELD.coreX, rock.y - FIELD.coreY);
-      if (dist < bestDist) { bestDist = dist; best = rock; }
-    }
-    return best;
-  }
-
-  return {
-    draw(world, fx) {
-      drawBackground();
-      const shake = fx.shakeOffset();
-      ctx.save();
-      ctx.translate(shake.x, shake.y);
-      drawArena(world);
-      drawCore(world);
-      const threat = nearestThreat(world);
-      for (const rock of world.asteroids) drawAsteroid(rock, rock === threat);
-      drawShield(world);
-      fx.draw(ctx);
-      ctx.restore();
-      drawHud(world);
-      if (world.state === 'playing') drawBanner(world);
-      if (world.state === 'title') drawTitle(world);
-      if (world.state === 'over') drawGameOver(world);
-      if (world.state === 'paused') drawPaused();
-    },
+const STARS = [];
+{
+  let seed = 1234567;
+  const rand = () => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return seed / 2147483648;
   };
+  for (let i = 0; i < 150; i++) {
+    STARS.push({ x: rand() * VIEW.width, y: rand() * VIEW.height, r: 0.6 + rand() * 1.5, a: 0.25 + rand() * 0.6 });
+  }
 }
 
-export { angleDiff };
+function padScore(score) {
+  return String(Math.floor(score)).padStart(6, '0');
+}
+
+function drawBackground(ctx) {
+  const gradient = ctx.createRadialGradient(CENTER.x, CENTER.y, 40, CENTER.x, CENTER.y, 620);
+  gradient.addColorStop(0, '#0a1226');
+  gradient.addColorStop(0.55, '#060a18');
+  gradient.addColorStop(1, COLORS.background);
+  ctx.fillStyle = gradient;
+  ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+  for (const star of STARS) {
+    ctx.globalAlpha = star.a;
+    ctx.fillStyle = '#cfe4ff';
+    ctx.beginPath();
+    ctx.arc(star.x, star.y, star.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawArenaRings(ctx) {
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(120, 160, 230, 0.20)';
+  ctx.beginPath();
+  ctx.arc(CENTER.x, CENTER.y, ARENA.rimRadius, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(55, 230, 255, 0.16)';
+  ctx.beginPath();
+  ctx.arc(CENTER.x, CENTER.y, ARENA.shieldRadius, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(255, 59, 87, 0.34)';
+  ctx.setLineDash([7, 7]);
+  ctx.beginPath();
+  ctx.arc(CENTER.x, CENTER.y, ARENA.dangerRadius, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = 'rgba(255, 120, 140, 0.85)';
+  ctx.font = 'bold 13px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('DANGER RING — LATE SAVES PAY GRAZE', CENTER.x, CENTER.y + ARENA.dangerRadius + 20);
+}
+
+function drawCollectorGates(ctx) {
+  for (const gate of GATES) {
+    ctx.strokeStyle = COLORS.gate;
+    ctx.lineWidth = 11;
+    ctx.shadowColor = COLORS.gate;
+    ctx.shadowBlur = 14;
+    ctx.beginPath();
+    ctx.arc(CENTER.x, CENTER.y, ARENA.rimRadius, gate.angle - gate.halfWidth, gate.angle + gate.halfWidth);
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    const labelX = CENTER.x + Math.cos(gate.angle) * (ARENA.rimRadius + 24);
+    const labelY = CENTER.y + Math.sin(gate.angle) * (ARENA.rimRadius + 24);
+    ctx.fillStyle = COLORS.gate;
+    ctx.font = 'bold 14px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('COLLECT', labelX, labelY + 5);
+  }
+}
+
+function drawCore(ctx, world) {
+  const pulse = 1 + Math.sin(world.time * 3) * 0.05;
+  ctx.save();
+  ctx.translate(CENTER.x, CENTER.y);
+  ctx.rotate(world.time * 0.35);
+  ctx.scale(pulse, pulse);
+  ctx.fillStyle = COLORS.core;
+  ctx.strokeStyle = COLORS.coreEdge;
+  ctx.lineWidth = 3;
+  ctx.shadowColor = COLORS.core;
+  ctx.shadowBlur = 22;
+  ctx.beginPath();
+  for (let i = 0; i < 6; i++) {
+    const a = (i / 6) * Math.PI * 2;
+    const x = Math.cos(a) * ARENA.coreRadius;
+    const y = Math.sin(a) * ARENA.coreRadius;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#fff8e2';
+  ctx.beginPath();
+  ctx.arc(0, 0, 8, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  if (world.invulnerableFor > 0) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(CENTER.x, CENTER.y, ARENA.coreRadius + 13, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+}
+
+function drawShieldArc(ctx, world) {
+  const a0 = world.shieldAngle - ARENA.shieldArcHalf;
+  const a1 = world.shieldAngle + ARENA.shieldArcHalf;
+  ctx.strokeStyle = COLORS.shield;
+  ctx.lineWidth = 13;
+  ctx.lineCap = 'round';
+  ctx.shadowColor = COLORS.shield;
+  ctx.shadowBlur = 16;
+  ctx.beginPath();
+  ctx.arc(CENTER.x, CENTER.y, ARENA.shieldRadius, a0, a1);
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(CENTER.x, CENTER.y, ARENA.shieldRadius, a0, a1);
+  ctx.stroke();
+  for (const end of [a0, a1]) {
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(CENTER.x + Math.cos(end) * ARENA.shieldRadius, CENTER.y + Math.sin(end) * ARENA.shieldRadius, 5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawAsteroid(ctx, asteroid) {
+  const spec = ASTEROID_KINDS[asteroid.kind];
+  const speed = Math.sqrt(asteroid.vx * asteroid.vx + asteroid.vy * asteroid.vy);
+  if (speed > 1) {
+    ctx.strokeStyle = spec.color;
+    ctx.globalAlpha = asteroid.kind === 'comet' ? 0.75 : 0.32;
+    ctx.lineWidth = asteroid.kind === 'comet' ? 5 : 3;
+    ctx.beginPath();
+    ctx.moveTo(asteroid.x, asteroid.y);
+    ctx.lineTo(asteroid.x - (asteroid.vx / speed) * asteroid.radius * 2.6, asteroid.y - (asteroid.vy / speed) * asteroid.radius * 2.6);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+  ctx.save();
+  ctx.translate(asteroid.x, asteroid.y);
+  ctx.rotate(asteroid.rotation);
+  ctx.fillStyle = spec.color;
+  ctx.strokeStyle = spec.edge;
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  for (let i = 0; i < spec.sides; i++) {
+    const a = (i / spec.sides) * Math.PI * 2;
+    const r = asteroid.radius * (i % 2 === 0 ? 1 : 0.78);
+    const x = Math.cos(a) * r;
+    const y = Math.sin(a) * r;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  if (asteroid.kind === 'splitter') {
+    ctx.strokeStyle = 'rgba(60,20,0,0.8)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-asteroid.radius * 0.6, 0);
+    ctx.lineTo(asteroid.radius * 0.6, 0);
+    ctx.moveTo(0, -asteroid.radius * 0.6);
+    ctx.lineTo(0, asteroid.radius * 0.6);
+    ctx.stroke();
+  }
+  ctx.restore();
+  if (asteroid.state === 'in' && asteroid.dangerTime > 0) {
+    ctx.strokeStyle = 'rgba(255, 210, 61, 0.8)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(asteroid.x, asteroid.y, asteroid.radius + 5, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+}
+
+function drawFx(ctx, fx, showFloaters) {
+  for (const particle of fx.particles) {
+    ctx.globalAlpha = Math.max(0, 1 - particle.age / particle.life);
+    ctx.fillStyle = particle.color;
+    ctx.beginPath();
+    ctx.arc(particle.x, particle.y, particle.size, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  for (const ring of fx.flashRings) {
+    const t = ring.age / ring.life;
+    ctx.globalAlpha = 0.85 * (1 - t);
+    ctx.strokeStyle = ring.color;
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.arc(ring.x, ring.y, 10 + t * 46, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  const pulseRadius = pulseRingRadius(fx);
+  if (pulseRadius > 0) {
+    ctx.globalAlpha = 0.8;
+    ctx.strokeStyle = COLORS.shield;
+    ctx.lineWidth = 6;
+    ctx.shadowColor = COLORS.shield;
+    ctx.shadowBlur = 18;
+    ctx.beginPath();
+    ctx.arc(CENTER.x, CENTER.y, pulseRadius, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = 1;
+  }
+  for (const floater of showFloaters ? fx.floaters : []) {
+    ctx.globalAlpha = Math.max(0, 1 - floater.age / floater.life);
+    ctx.fillStyle = floater.color;
+    ctx.font = `bold ${floater.size}px system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.fillText(floater.text, floater.x, floater.y);
+  }
+  ctx.globalAlpha = 1;
+  if (fx.hitFlashFor > 0) {
+    ctx.fillStyle = `rgba(255, 40, 70, ${(fx.hitFlashFor / 0.35) * 0.16})`;
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+  }
+}
+
+function drawCoreLives(ctx, world) {
+  ctx.textAlign = 'left';
+  ctx.fillStyle = COLORS.dim;
+  ctx.font = 'bold 15px system-ui, sans-serif';
+  ctx.fillText('CORE', 26, 34);
+  for (let i = 0; i < RULES.maxLives; i++) {
+    const x = 34 + i * 30;
+    const y = 56;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.beginPath();
+    for (let s = 0; s < 6; s++) {
+      const a = (s / 6) * Math.PI * 2;
+      const px = Math.cos(a) * 11;
+      const py = Math.sin(a) * 11;
+      if (s === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    if (i < world.lives) {
+      ctx.fillStyle = COLORS.core;
+      ctx.fill();
+      ctx.strokeStyle = COLORS.coreEdge;
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = 'rgba(160,170,200,0.4)';
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+}
+
+function drawHud(ctx, world) {
+  ctx.textAlign = 'center';
+  ctx.fillStyle = COLORS.dim;
+  ctx.font = 'bold 15px system-ui, sans-serif';
+  ctx.fillText('S C O R E', CENTER.x, 30);
+  ctx.fillStyle = COLORS.text;
+  ctx.font = 'bold 42px ui-monospace, monospace';
+  ctx.fillText(padScore(world.score), CENTER.x, 72);
+  ctx.fillStyle = COLORS.combo;
+  ctx.font = 'bold 22px system-ui, sans-serif';
+  ctx.fillText(`×${world.multiplier} COMBO`, CENTER.x, 100);
+
+  drawCoreLives(ctx, world);
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = COLORS.dim;
+  ctx.font = 'bold 15px system-ui, sans-serif';
+  ctx.fillText('WAVE', VIEW.width - 26, 34);
+  ctx.fillStyle = COLORS.text;
+  ctx.font = 'bold 38px ui-monospace, monospace';
+  ctx.fillText(String(world.wave), VIEW.width - 26, 72);
+  ctx.fillStyle = COLORS.dim;
+  ctx.font = 'bold 15px system-ui, sans-serif';
+  ctx.fillText(`BEST ${padScore(Math.max(world.best, world.score))}`, VIEW.width - 26, 98);
+  ctx.fillText(`NEXT WAVE ${world.waveResolved}/${waveQuota(world.wave)}`, VIEW.width - 26, 120);
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = COLORS.dim;
+  ctx.font = 'bold 15px system-ui, sans-serif';
+  ctx.fillText('PULSE', 26, VIEW.height - 52);
+  for (let i = 0; i < RULES.maxPulseCharges; i++) {
+    const x = 34 + i * 26;
+    const y = VIEW.height - 30;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(Math.PI / 4);
+    if (i < world.pulseCharges) {
+      ctx.fillStyle = COLORS.shield;
+      ctx.fillRect(-7, -7, 14, 14);
+    } else {
+      ctx.strokeStyle = 'rgba(160,170,200,0.4)';
+      ctx.strokeRect(-7, -7, 14, 14);
+    }
+    ctx.restore();
+  }
+  ctx.fillStyle = COLORS.dim;
+  ctx.font = '14px system-ui, sans-serif';
+  ctx.fillText('SPACE / CLICK = PULSE', 26, VIEW.height - 8);
+
+  ctx.textAlign = 'right';
+  ctx.fillText('MOUSE = AIM SHIELD · P = PAUSE · R = RESTART', VIEW.width - 26, VIEW.height - 8);
+
+  if (world.bannerFor > 0 && world.phase === 'playing') {
+    ctx.globalAlpha = Math.min(1, world.bannerFor);
+    ctx.fillStyle = COLORS.text;
+    ctx.font = 'bold 54px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(`WAVE ${world.wave}`, CENTER.x, 168);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawPanel(ctx, width, height) {
+  const x = CENTER.x - width / 2;
+  const y = CENTER.y - height / 2;
+  ctx.fillStyle = COLORS.panel;
+  ctx.strokeStyle = 'rgba(120, 180, 255, 0.55)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(x, y, width, height, 16);
+  ctx.fill();
+  ctx.stroke();
+  return { x, y };
+}
+
+function drawTitlePanel(ctx, world) {
+  drawPanel(ctx, 640, 330);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = COLORS.shield;
+  ctx.font = 'bold 64px system-ui, sans-serif';
+  ctx.fillText('AEGIS ORBIT', CENTER.x, CENTER.y - 92);
+  ctx.fillStyle = COLORS.text;
+  ctx.font = '21px system-ui, sans-serif';
+  ctx.fillText('Guard the amber core. Your shield arc orbits it and follows the mouse.', CENTER.x, CENTER.y - 44);
+  ctx.fillText('Meet an asteroid with the shield to deflect it back out — where it lands', CENTER.x, CENTER.y - 16);
+  ctx.fillText('on the arc decides where it flies. Send it through a green COLLECT gate', CENTER.x, CENTER.y + 12);
+  ctx.fillText('for 10× your combo. Deflect late, inside the danger ring, for GRAZE 25×.', CENTER.x, CENTER.y + 40);
+  ctx.fillStyle = COLORS.core;
+  ctx.font = 'bold 24px system-ui, sans-serif';
+  ctx.fillText('CLICK OR PRESS ENTER TO START', CENTER.x, CENTER.y + 96);
+  ctx.fillStyle = COLORS.dim;
+  ctx.font = '16px system-ui, sans-serif';
+  ctx.fillText('SPACE / CLICK = PULSE · A/D = ROTATE · P = PAUSE · R = RESTART', CENTER.x, CENTER.y + 128);
+  void world;
+}
+
+function drawGameOverPanel(ctx, world) {
+  drawPanel(ctx, 560, 320);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = COLORS.danger;
+  ctx.font = 'bold 58px system-ui, sans-serif';
+  ctx.fillText('GAME OVER', CENTER.x, CENTER.y - 88);
+  ctx.fillStyle = COLORS.dim;
+  ctx.font = 'bold 16px system-ui, sans-serif';
+  ctx.fillText('FINAL SCORE', CENTER.x, CENTER.y - 44);
+  ctx.fillStyle = COLORS.text;
+  ctx.font = 'bold 52px ui-monospace, monospace';
+  ctx.fillText(padScore(world.score), CENTER.x, CENTER.y + 6);
+  ctx.font = 'bold 20px system-ui, sans-serif';
+  ctx.fillText(`WAVE REACHED ${world.wave}    BEST ${padScore(world.best)}`, CENTER.x, CENTER.y + 48);
+  ctx.fillStyle = COLORS.dim;
+  ctx.font = '17px system-ui, sans-serif';
+  ctx.fillText(`COLLECTED ${world.stats.collected} · GRAZED ${world.stats.grazed} · DEFLECTED ${world.stats.deflected}`, CENTER.x, CENTER.y + 80);
+  ctx.fillStyle = COLORS.core;
+  ctx.font = 'bold 22px system-ui, sans-serif';
+  ctx.fillText('PRESS R OR CLICK TO RESTART', CENTER.x, CENTER.y + 122);
+}
+
+function drawPausePanel(ctx) {
+  drawPanel(ctx, 360, 150);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = COLORS.text;
+  ctx.font = 'bold 40px system-ui, sans-serif';
+  ctx.fillText('PAUSED', CENTER.x, CENTER.y - 8);
+  ctx.fillStyle = COLORS.dim;
+  ctx.font = '17px system-ui, sans-serif';
+  ctx.fillText('PRESS P TO RESUME', CENTER.x, CENTER.y + 32);
+}
+
+export function drawWorld(ctx, world, fx, paused) {
+  drawBackground(ctx);
+  const shake = shakeOffset(fx);
+  ctx.save();
+  ctx.translate(shake.x, shake.y);
+  drawArenaRings(ctx);
+  drawCollectorGates(ctx);
+  for (const asteroid of world.asteroids) drawAsteroid(ctx, asteroid);
+  drawCore(ctx, world);
+  drawShieldArc(ctx, world);
+  drawFx(ctx, fx, world.phase !== 'over');
+  ctx.restore();
+  drawHud(ctx, world);
+  if (world.phase === 'title') drawTitlePanel(ctx, world);
+  if (world.phase === 'over') drawGameOverPanel(ctx, world);
+  if (paused && world.phase === 'playing') drawPausePanel(ctx);
+}

@@ -1,139 +1,157 @@
-// Screenshot scenes: an autopilot plays the real rules at a fixed seed
-// until the frame shows the game at its best, then stops the clock.
-// ?shot=cover|play|pulse|over&seed=1 — used to take the entry's screenshots.
+// AEGIS ORBIT — autopilot and screenshot staging.
+// One job: play the real rules with a scripted pilot so the screenshots
+// are genuine frames of the game, staged at dense, readable moments.
 
-import { FIELD, WAVES } from './config.js';
-import { angleDiff, nearestGateAngle } from './world.js';
+import { ARENA, GATES, RULES } from './config.js';
+import { angleDifference, asteroidAngle, asteroidDistance, crowdedNearCore, startGame, stepWorld, visibleThreats } from './world.js';
+import { reactToEvents, stepFx } from './fx.js';
 
 const STEP = 1 / 60;
 
-// Where the shield should sit to meet this rock and send it to a gate:
-// outgoing angle = rock angle + offset x aimFactor, offset = rock - shield.
-function aimAngleFor(rock) {
-  const rockAngle = Math.atan2(rock.y - FIELD.coreY, rock.x - FIELD.coreX);
-  const gate = nearestGateAngle(rockAngle);
-  let offset = angleDiff(gate, rockAngle) / WAVES.aimFactor;
-  offset = Math.max(-0.4, Math.min(0.4, offset));
-  return rockAngle - offset;
-}
-
-function pickTarget(world) {
-  let best = null;
-  let bestTime = Infinity;
-  for (const rock of world.asteroids) {
-    if (rock.deflected) continue;
-    const dist = Math.hypot(rock.x - FIELD.coreX, rock.y - FIELD.coreY);
-    const speed = Math.max(Math.hypot(rock.vx, rock.vy), 1);
-    const timeToShield = (dist - FIELD.shieldRadius) / speed;
-    if (timeToShield < bestTime) { bestTime = timeToShield; best = rock; }
+function nearestGateAngle(angle) {
+  let best = GATES[0].angle;
+  let bestDiff = Infinity;
+  for (const gate of GATES) {
+    const diff = Math.abs(angleDifference(gate.angle, angle));
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = gate.angle;
+    }
   }
   return best;
 }
 
-// skill 1 = sharp pilot, 0.6 = the sluggish pilot the game-over scene uses.
-export function createPilot(skill) {
-  const turnRate = skill >= 1 ? 17 : 2.3;
-  const reactionSteps = skill >= 1 ? 1 : 16;
-  let desired = -Math.PI / 2;
-  let sinceThink = 99;
-  return {
-    steer(world, fx, pulseMode) {
-      sinceThink += 1;
-      if (sinceThink >= reactionSteps) {
-        sinceThink = 0;
-        const target = pickTarget(world);
-        if (target) desired = aimAngleFor(target);
-      }
-      const diff = angleDiff(desired, world.shieldTargetAngle);
-      const maxTurn = turnRate * STEP;
-      world.shieldTargetAngle += Math.max(-maxTurn, Math.min(maxTurn, diff));
-      if (pulseMode === 'eager') {
-        // Keep at least two charges in reserve so the HUD still shows credits.
-        if (world.wave >= 4 && world.crowdedCount() >= 3 && world.pulseCharges >= 3) world.firePulse();
-      } else if (pulseMode === 'sparing') {
-        if (world.crowdedCount() >= 4 && world.pulseCharges >= 3) world.firePulse();
-      }
-      world.step(STEP);
-      fx.step(STEP);
-      for (const event of world.events) fx.onEvent(event);
-      world.clearEvents();
-    },
-  };
+export function autopilotInput(world, pilot) {
+  let target = null;
+  let bestTime = Infinity;
+  for (const asteroid of world.asteroids) {
+    if (asteroid.state !== 'in') continue;
+    const distance = asteroidDistance(asteroid);
+    const speed = Math.sqrt(asteroid.vx * asteroid.vx + asteroid.vy * asteroid.vy);
+    const timeToCore = (distance - ARENA.shieldRadius) / Math.max(speed, 1);
+    if (timeToCore < bestTime) {
+      bestTime = timeToCore;
+      target = asteroid;
+    }
+  }
+  let desired = pilot.shieldAngle;
+  if (target) {
+    const angle = asteroidAngle(target);
+    const gate = nearestGateAngle(angle);
+    const wantedOffset = Math.max(
+      -ARENA.shieldArcHalf * 0.9,
+      Math.min(ARENA.shieldArcHalf * 0.9, angleDifference(gate, angle) / RULES.aimGain),
+    );
+    desired = angle - wantedOffset;
+  }
+  const turn = angleDifference(desired, pilot.shieldAngle);
+  const maxTurn = pilot.turnRate * STEP;
+  pilot.shieldAngle += Math.max(-maxTurn, Math.min(maxTurn, turn));
+  const crowded = crowdedNearCore(world);
+  const pulse = pilot.usePulse && crowded >= 4 && (world.pulseCharges > 1 || crowded >= 6);
+  return { shieldAngle: pilot.shieldAngle, pulse };
 }
 
-function threatInsideDangerRing(world) {
-  for (const rock of world.asteroids) {
-    if (!rock.deflected && Math.hypot(rock.x - FIELD.coreX, rock.y - FIELD.coreY) < FIELD.dangerRadius) return true;
+function anyInDangerRing(world) {
+  return world.asteroids.some((asteroid) => asteroid.state === 'in' && asteroidDistance(asteroid) < ARENA.dangerRadius);
+}
+
+function recentScoringEvent(fx) {
+  const age = fx.stepCount - fx.lastEventAtStep;
+  return age >= 5 && age <= 30 && fx.lastEventY > 120;
+}
+
+function stageCondition(scene, world, fx, pulseFiredAt) {
+  if (scene === 'cover') {
+    const main =
+      world.wave >= 5 &&
+      visibleThreats(world) >= 8 &&
+      world.stats.deflected >= 2 &&
+      world.multiplier >= 3 &&
+      anyInDangerRing(world) &&
+      world.pulseCharges >= 2 &&
+      recentScoringEvent(fx);
+    const fallback = world.wave >= 7 && visibleThreats(world) >= 6 && world.multiplier >= 2 && world.pulseCharges >= 1;
+    return main || fallback;
+  }
+  if (scene === 'play') {
+    return (
+      world.wave >= 3 &&
+      visibleThreats(world) >= 5 &&
+      world.stats.deflected >= 1 &&
+      world.multiplier >= 2 &&
+      recentScoringEvent(fx)
+    );
+  }
+  if (scene === 'pulse') {
+    if (!fx.pulseRing) return false;
+    const ringAge = fx.pulseRing.age;
+    const incoming = world.asteroids.filter((asteroid) => asteroid.state === 'in').length;
+    return ringAge >= 0.24 && ringAge <= 0.6 && incoming >= 2 && pulseFiredAt > 0;
   }
   return false;
 }
 
-function freshEventInFrame(world) {
-  const age = world.stepCount - world.lastScoreStep;
-  return age >= 6 && age <= 24 && world.lastEventY > 110;
-}
-
-function quadrantSpread(world) {
-  const quadrants = new Set();
-  for (const rock of world.asteroids) {
-    const dist = Math.hypot(rock.x - FIELD.coreX, rock.y - FIELD.coreY);
-    if (dist < 430) quadrants.add((rock.x >= FIELD.coreX ? 1 : 0) + (rock.y >= FIELD.coreY ? 2 : 0));
-  }
-  return quadrants.size;
-}
-
-function coverReady(world) {
-  return world.wave >= 6 && world.visibleThreats() >= 7 && world.deflectsTotal >= 2 &&
-    world.multiplier >= 3 && threatInsideDangerRing(world) && world.pulseCharges >= 2 &&
-    quadrantSpread(world) >= 3 && freshEventInFrame(world);
-}
-
-function coverFallback(world) {
-  return world.wave >= 7 && world.visibleThreats() >= 5 && world.multiplier >= 2 && world.pulseCharges >= 1;
-}
-
-function playReady(world) {
-  return world.wave >= 3 && world.visibleThreats() >= 5 && world.deflectsTotal >= 1 &&
-    world.multiplier >= 2 && freshEventInFrame(world);
-}
-
-function playFallback(world) {
-  return world.wave >= 5 && world.visibleThreats() >= 4;
-}
-
-// Runs one scene to its stop frame. Returns the number of steps taken.
-export function runShotScene(world, fx, scene) {
-  const maxSteps = 26000;
-  if (scene === 'over') {
-    const pilot = createPilot(0.6);
-    let steps = 0;
-    while (world.state !== 'over' && steps < maxSteps) {
-      pilot.steer(world, fx, 'never');
-      steps += 1;
+export function stageShot(world, fx, scene) {
+  startGame(world);
+  const pilot = {
+    shieldAngle: -Math.PI / 2,
+    turnRate: scene === 'over' ? 2.3 : 7.5,
+    usePulse: scene !== 'over',
+  };
+  let pulseFiredAt = -1;
+  let overSteps = 0;
+  const maxSteps = 60 * 300;
+  for (let step = 0; step < maxSteps; step++) {
+    const input = autopilotInput(world, pilot);
+    if (scene === 'pulse' && pulseFiredAt < 0) {
+      input.pulse = world.wave >= 3 && crowdedNearCore(world) >= 3 && world.pulseCharges > 0;
+      if (input.pulse) pulseFiredAt = step;
     }
-    for (let i = 0; i < 75; i++) { world.step(STEP); fx.step(STEP); }
-    return steps;
-  }
-
-  const pilot = createPilot(1);
-  let steps = 0;
-  let pulseFired = false;
-  while (steps < maxSteps && world.state === 'playing') {
-    if (scene === 'pulse') {
-      const before = world.pulseCharges;
-      pilot.steer(world, fx, 'eager');
-      if (world.pulseCharges < before) pulseFired = true;
-      if (pulseFired && fx.pulseWave >= 0.45 && fx.pulseWave <= 0.68 && world.incomingCount() >= 4 && world.visibleThreats() >= 6) break;
-      if (pulseFired && fx.pulseWave > 0.68) pulseFired = false; // ring passed too sparse: wait for the next blast
-      if (world.wave >= 8 && !pulseFired && world.crowdedCount() >= 2) world.firePulse();
-    } else if (scene === 'play') {
-      pilot.steer(world, fx, 'sparing');
-      if (playReady(world) || playFallback(world)) break;
-    } else { // cover
-      pilot.steer(world, fx, 'sparing');
-      if (coverReady(world) || coverFallback(world)) break;
+    stepWorld(world, STEP, input);
+    reactToEvents(fx, world.events);
+    stepFx(fx, STEP);
+    if (scene === 'over') {
+      if (world.phase === 'over') {
+        overSteps += 1;
+        if (overSteps >= 24) break;
+      }
+      continue;
     }
-    steps += 1;
+    if (world.phase === 'over') {
+      startGame(world);
+      pilot.shieldAngle = -Math.PI / 2;
+      continue;
+    }
+    if (stageCondition(scene, world, fx, pulseFiredAt)) break;
   }
-  return steps;
+  return {
+    wave: world.wave,
+    score: world.score,
+    multiplier: world.multiplier,
+    visible: visibleThreats(world),
+    phase: world.phase,
+  };
+}
+
+export function soakAutopilot(world, seconds, turnRate) {
+  startGame(world);
+  const pilot = { shieldAngle: -Math.PI / 2, turnRate, usePulse: true };
+  const steps = Math.floor(seconds / STEP);
+  let maxWave = 1;
+  for (let step = 0; step < steps; step++) {
+    stepWorld(world, STEP, autopilotInput(world, pilot));
+    maxWave = Math.max(maxWave, world.wave);
+    if (world.phase === 'over') break;
+  }
+  return {
+    phase: world.phase,
+    wave: world.wave,
+    maxWave,
+    score: world.score,
+    lives: world.lives,
+    stats: world.stats,
+    asteroidsLeft: world.asteroids.length,
+    waveResolved: world.waveResolved,
+  };
 }
