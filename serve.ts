@@ -1,14 +1,15 @@
-// AEGIS ORBIT — local static server for play-testing game/ in a browser.
-
+// NOVA DRIFT local static server for play-testing game/.
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const portArg = process.argv.indexOf('--port');
-const port = portArg >= 0 ? Number(process.argv[portArg + 1]) : 8080;
-const root = join(process.cwd(), 'game');
+const root = join(fileURLToPath(new URL('.', import.meta.url)), 'game');
+const portIndex = process.argv.indexOf('--port');
+const portValue = portIndex === -1 ? undefined : process.argv[portIndex + 1];
+const port = portValue === undefined ? 8080 : Number(portValue);
 
-const MIME = {
+const mimeTypes: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',
@@ -20,19 +21,29 @@ const MIME = {
   '.svg': 'image/svg+xml',
 };
 
-createServer(async (request, response) => {
+const server = createServer(async (req, res) => {
   try {
-    const url = new URL(request.url || '/', 'http://localhost');
-    let path = decodeURIComponent(url.pathname);
-    if (path === '/') path = '/index.html';
-    const filePath = join(root, normalize(path).replace(/^(\.\.[/\\])+/, ''));
-    const body = await readFile(filePath);
-    response.writeHead(200, { 'content-type': MIME[extname(filePath)] || 'application/octet-stream' });
-    response.end(body);
+    const requestUrl = new URL(req.url ?? '/', 'http://localhost');
+    let pathname = decodeURIComponent(requestUrl.pathname);
+    if (pathname === '/') pathname = '/index.html';
+
+    const normalizedPath = normalize(pathname);
+    const safePath = normalizedPath
+      .replace(/^(?:\.\.(?:[\/\\]|$))+/, '')
+      .replace(/^[\/\\]+/, '');
+    const filePath = join(root, safePath);
+    const contents = await readFile(filePath);
+
+    res.writeHead(200, {
+      'Content-Type': mimeTypes[extname(filePath).toLowerCase()] ?? 'application/octet-stream',
+    });
+    res.end(contents);
   } catch {
-    response.writeHead(404, { 'content-type': 'text/plain' });
-    response.end('not found');
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('404 Not Found\n');
   }
-}).listen(port, () => {
-  console.log(`AEGIS ORBIT served at http://localhost:${port}/`);
+});
+
+server.listen(port, () => {
+  console.log(`NOVA DRIFT served at http://localhost:${port}/`);
 });

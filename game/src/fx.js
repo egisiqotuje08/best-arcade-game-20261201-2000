@@ -1,118 +1,208 @@
-// AEGIS ORBIT — particles, impact flash rings, floating score text,
-// pulse ring and screen shake.
-// One job: make every rule outcome visible the frame it happens.
+// NOVA DRIFT
+// One job: particles, floating score text, rings, shake and hitstop.
 
-import { ARENA, CENTER, COLORS } from './config.js';
-import { EVENT_COLLECT, EVENT_CORE_HIT, EVENT_DEFLECT, EVENT_ESCAPE, EVENT_GRAZE, EVENT_PULSE, EVENT_SPLIT, EVENT_WAVE_CLEAR } from './world.js';
+import { EVENTS } from './config.js';
+import { createRandom } from './random.js';
 
 export function createFx() {
   return {
+    rng: createRandom(987654321),
     particles: [],
-    flashRings: [],
     floaters: [],
-    pulseRing: null,
-    shakeFor: 0,
-    shakePower: 0,
-    hitFlashFor: 0,
+    rings: [],
+    shake: 0,
+    hitstop: 0,
+    stepCount: 0,
     lastEventAtStep: -999,
     lastEventY: 0,
-    stepCount: 0,
+    flashRed: 0,
   };
 }
 
-function burst(fx, x, y, count, speed, color) {
-  for (let i = 0; i < count; i++) {
-    const angle = (i / count) * Math.PI * 2 + Math.random() * 0.4;
-    const velocity = speed * (0.35 + Math.random() * 0.75);
-    fx.particles.push({
-      x, y,
-      vx: Math.cos(angle) * velocity,
-      vy: Math.sin(angle) * velocity,
-      life: 0.55 + Math.random() * 0.3,
-      age: 0,
-      color,
-      size: 2 + Math.random() * 2.5,
-    });
+function randomBetween(fx, min, max) {
+  return min + fx.rng.next() * (max - min);
+}
+
+function addParticle(fx, x, y, vx, vy, life, size, color, drag = 2.2) {
+  fx.particles.push({ x, y, vx, vy, life, maxLife: life, size, color, drag });
+}
+
+function burstParticles(fx, x, y, count, color, minSpeed, maxSpeed, minLife, maxLife, minSize, maxSize) {
+  for (let i = 0; i < count; i += 1) {
+    const angle = fx.rng.next() * Math.PI * 2;
+    const speed = randomBetween(fx, minSpeed, maxSpeed);
+    const life = randomBetween(fx, minLife, maxLife);
+    const size = randomBetween(fx, minSize, maxSize);
+    addParticle(fx, x, y, Math.cos(angle) * speed, Math.sin(angle) * speed, life, size, color);
   }
 }
 
-function addFlashRing(fx, x, y, color) {
-  fx.flashRings.push({ x, y, color, age: 0, life: 0.38 });
-  if (fx.flashRings.length > 10) fx.flashRings.shift();
+function addFloater(fx, x, y, text, color, size, life = 0.9, vy = -46) {
+  fx.floaters.push({
+    x,
+    y,
+    vy,
+    life,
+    maxLife: life,
+    text,
+    color,
+    size,
+  });
 }
 
-function addFloater(fx, x, y, text, color, size) {
-  fx.floaters.push({ x, y, text, color, size, age: 0, life: 1.15 });
+function addRing(fx, x, y, maxR, color, width = 2, life = 0.4) {
+  fx.rings.push({
+    x,
+    y,
+    r: 0,
+    maxR,
+    life,
+    maxLife: life,
+    color,
+    width,
+  });
+}
+
+function noteScoring(fx, event) {
+  fx.lastEventAtStep = fx.stepCount;
+  fx.lastEventY = event.y || 0;
 }
 
 export function reactToEvents(fx, events) {
-  for (const event of events) {
-    fx.lastEventAtStep = fx.stepCount;
-    fx.lastEventY = event.y;
-    if (event.type === EVENT_DEFLECT) {
-      burst(fx, event.x, event.y, 14, 170, COLORS.shield);
-      addFlashRing(fx, event.x, event.y, COLORS.shield);
-    } else if (event.type === EVENT_COLLECT) {
-      burst(fx, event.x, event.y, 18, 190, COLORS.gate);
-      addFlashRing(fx, event.x, event.y, COLORS.gate);
-      addFloater(fx, event.x, event.y - 14, `+${event.points} COLLECT`, COLORS.gate, 24);
-    } else if (event.type === EVENT_GRAZE) {
-      burst(fx, event.x, event.y, 20, 210, '#ffd23d');
-      addFlashRing(fx, event.x, event.y, '#ffd23d');
-      addFloater(fx, event.x, event.y - 16, `GRAZE +${event.points}`, '#ffd23d', 26);
-    } else if (event.type === EVENT_ESCAPE) {
-      addFloater(fx, event.x, event.y - 10, `+${event.points}`, COLORS.dim, 17);
-    } else if (event.type === EVENT_CORE_HIT) {
-      burst(fx, event.x, event.y, 26, 260, COLORS.core);
-      fx.shakeFor = 0.32;
-      fx.shakePower = 9;
-      fx.hitFlashFor = 0.35;
-      addFloater(fx, CENTER.x, CENTER.y - 64, 'CORE HIT', COLORS.danger, 30);
-      addFloater(fx, CENTER.x, CENTER.y - 38, event.reason, COLORS.text, 16);
-    } else if (event.type === EVENT_PULSE) {
-      fx.pulseRing = { age: 0, life: 0.62 };
-      burst(fx, CENTER.x, CENTER.y, 30, 240, COLORS.shield);
-      if (event.kills > 0) addFloater(fx, CENTER.x, CENTER.y + 74, `PULSE +${event.points}`, COLORS.shield, 22);
-    } else if (event.type === EVENT_SPLIT) {
-      burst(fx, event.x, event.y, 10, 130, '#ff8a3d');
-    } else if (event.type === EVENT_WAVE_CLEAR) {
-      addFloater(fx, CENTER.x, CENTER.y + 96, '+1 PULSE', COLORS.shield, 19);
+  for (const event of events || []) {
+    if (!event) continue;
+    const x = event.x ?? 0;
+    const y = event.y ?? 0;
+
+    switch (event.type) {
+      case EVENTS.enemyDeath: {
+        const color = event.color || '#ffffff';
+        burstParticles(fx, x, y, 14, color, 60, 260, 0.35, 0.7, 2, 4);
+        addRing(fx, x, y, 40, color);
+        if (event.points > 0) {
+          addFloater(fx, x, y - 10, `+${event.points}`,
+            event.pointBlank ? '#ffd54f' : '#f4f8ff',
+            event.pointBlank ? 22 : 16);
+        }
+        noteScoring(fx, event);
+        break;
+      }
+      case EVENTS.enemyHit:
+        burstParticles(fx, x, y, 3, '#fff59d', 55, 150, 0.12, 0.28, 1.5, 3);
+        break;
+      case EVENTS.shieldBlock:
+        burstParticles(fx, x, y, 4, '#90a4c8', 40, 130, 0.16, 0.32, 1.5, 3);
+        addRing(fx, x, y, 18, '#90a4c8', 2, 0.28);
+        break;
+      case EVENTS.graze:
+        addFloater(fx, x, y - 16, `GRAZE +${event.points}`, '#37e6ff', 15);
+        burstParticles(fx, x, y, 5, '#37e6ff', 35, 120, 0.18, 0.36, 1.5, 3);
+        noteScoring(fx, event);
+        break;
+      case EVENTS.dashThrough:
+        addFloater(fx, x, y, `DASH +${event.points}`, '#69f0ae', 17);
+        addRing(fx, x, y, 34, '#69f0ae');
+        noteScoring(fx, event);
+        break;
+      case EVENTS.dash: {
+        const dx = event.dx ?? 0;
+        const dy = event.dy ?? 0;
+        for (let k = 1; k <= 8; k += 1) {
+          addParticle(fx, x - dx * k * 8, y - dy * k * 8,
+            -dx * 35, -dy * 35, 0.25, 3, '#37e6ff');
+        }
+        break;
+      }
+      case EVENTS.bomb:
+        addRing(fx, x, y, event.radius, '#ffb74d', 5, 0.6);
+        fx.shake = Math.max(fx.shake, 10);
+        break;
+      case EVENTS.playerHit:
+        fx.shake = Math.max(fx.shake, 14);
+        fx.hitstop = 0.07;
+        fx.flashRed = 0.5;
+        burstParticles(fx, x, y, 18, '#ff3b57', 70, 250, 0.25, 0.55, 2, 4);
+        break;
+      case EVENTS.gemPickup:
+        addFloater(fx, x, y, `+${event.points}`, '#69f0ae', 13);
+        burstParticles(fx, x, y, 4, '#69f0ae', 35, 120, 0.16, 0.34, 1.5, 3);
+        noteScoring(fx, event);
+        break;
+      case EVENTS.waveClear:
+        addFloater(fx, 640, 300, `WAVE CLEAR +${event.points}`, '#ffd54f', 26);
+        break;
+      case EVENTS.bossDeath: {
+        const bossX = event.x ?? 640;
+        const bossY = event.y ?? 300;
+        burstParticles(fx, bossX, bossY, 40, '#ffd54f', 50, 280, 0.5, 1, 2, 5);
+        addRing(fx, bossX, bossY, 180, '#ffd54f', 3, 0.8);
+        fx.shake = Math.max(fx.shake, 16);
+        addFloater(fx, bossX, bossY, `BOSS DOWN +${event.points}`, '#ffd54f', 26);
+        break;
+      }
+      case EVENTS.bossPhase:
+        addFloater(fx, 640, 240, `${event.name} — PHASE 2`, '#ff3b57', 22);
+        break;
+      case EVENTS.mineExplode:
+        burstParticles(fx, x, y, 12, '#c0ca33', 45, 190, 0.35, 0.65, 2, 4);
+        addRing(fx, x, y, 70, '#c0ca33');
+        break;
+      case EVENTS.upgradeChosen:
+        addFloater(fx, 640, 300, `${event.name} INSTALLED`, '#37e6ff', 20);
+        break;
+      case EVENTS.gameOver:
+        fx.shake = Math.max(fx.shake, 18);
+        burstParticles(fx, 640, 420, 30, '#ff3b57', 50, 220, 0.4, 0.9, 2, 5);
+        break;
+      default:
+        break;
     }
+  }
+
+  if (fx.particles.length > 600) {
+    fx.particles.splice(0, fx.particles.length - 600);
   }
 }
 
 export function stepFx(fx, dt) {
+  const delta = Number.isFinite(dt) ? Math.max(0, dt) : 0;
   fx.stepCount += 1;
-  for (const particle of fx.particles) {
-    particle.age += dt;
-    particle.x += particle.vx * dt;
-    particle.y += particle.vy * dt;
-    particle.vx *= 0.92;
-    particle.vy *= 0.92;
+
+  for (let i = fx.particles.length - 1; i >= 0; i -= 1) {
+    const particle = fx.particles[i];
+    particle.life -= delta;
+    particle.x += particle.vx * delta;
+    particle.y += particle.vy * delta;
+    const damping = Math.max(0, 1 - (particle.drag ?? 2.2) * delta);
+    particle.vx *= damping;
+    particle.vy *= damping;
+    if (particle.life <= 0) fx.particles.splice(i, 1);
   }
-  fx.particles = fx.particles.filter((particle) => particle.age < particle.life);
-  for (const ring of fx.flashRings) ring.age += dt;
-  fx.flashRings = fx.flashRings.filter((ring) => ring.age < ring.life);
-  for (const floater of fx.floaters) {
-    floater.age += dt;
-    floater.y -= 34 * dt;
+
+  for (let i = fx.floaters.length - 1; i >= 0; i -= 1) {
+    const floater = fx.floaters[i];
+    floater.y += floater.vy * delta;
+    floater.life -= delta;
+    if (floater.life <= 0) fx.floaters.splice(i, 1);
   }
-  fx.floaters = fx.floaters.filter((floater) => floater.age < floater.life);
-  if (fx.pulseRing) {
-    fx.pulseRing.age += dt;
-    if (fx.pulseRing.age >= fx.pulseRing.life) fx.pulseRing = null;
+
+  for (let i = fx.rings.length - 1; i >= 0; i -= 1) {
+    const ring = fx.rings[i];
+    ring.r += (ring.maxR / ring.maxLife) * delta;
+    ring.life -= delta;
+    if (ring.life <= 0) fx.rings.splice(i, 1);
   }
-  if (fx.shakeFor > 0) fx.shakeFor -= dt;
-  if (fx.hitFlashFor > 0) fx.hitFlashFor -= dt;
+
+  fx.shake = Math.max(0, fx.shake - 60 * delta);
+  fx.shake *= Math.exp(-6 * delta);
+  fx.flashRed = Math.max(0, fx.flashRed - delta * 1.6);
+  fx.hitstop = Math.max(0, fx.hitstop);
 }
 
-export function shakeOffset(fx) {
-  if (fx.shakeFor <= 0) return { x: 0, y: 0 };
-  const power = fx.shakePower * (fx.shakeFor / 0.32);
-  return { x: (Math.random() - 0.5) * power, y: (Math.random() - 0.5) * power };
-}
-
-export function pulseRingRadius(fx) {
-  if (!fx.pulseRing) return 0;
-  return ARENA.pulseRadius * (fx.pulseRing.age / fx.pulseRing.life);
+export function fxShakeOffset(fx) {
+  if (fx.shake < 0.2) return { x: 0, y: 0 };
+  return {
+    x: (fx.rng.next() * 2 - 1) * fx.shake,
+    y: (fx.rng.next() * 2 - 1) * fx.shake,
+  };
 }

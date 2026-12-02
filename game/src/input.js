@@ -1,67 +1,126 @@
-// AEGIS ORBIT — mouse and keyboard state.
-// One job: turn raw browser input into the shield angle and button
-// presses the world consumes. The shield follows the mouse in the same
-// frame; A/D and the arrow keys rotate it instead when the mouse rests.
-
-import { CENTER } from './config.js';
+// NOVA DRIFT
+// Keyboard and mouse state become the frame the world consumes; aim answers the same frame.
 
 export function createInput(canvas) {
   const input = {
-    shieldAngle: -Math.PI / 2,
-    mouseSeen: false,
-    pulseQueued: false,
+    keysDown: new Set(),
+    aimX: 640,
+    aimY: 300,
+    firing: false,
+    dashQueued: false,
+    bombQueued: false,
     startQueued: false,
     restartQueued: false,
     pauseQueued: false,
-    keysDown: new Set(),
+    chooseQueued: -1,
+    clicked: false,
+    clickX: 0,
+    clickY: 0,
   };
 
-  function canvasPoint(event) {
+  const canvasPoint = (event) => {
     const rect = canvas.getBoundingClientRect();
     return {
       x: ((event.clientX - rect.left) / rect.width) * canvas.width,
       y: ((event.clientY - rect.top) / rect.height) * canvas.height,
     };
-  }
+  };
 
   canvas.addEventListener('mousemove', (event) => {
     const point = canvasPoint(event);
-    input.shieldAngle = Math.atan2(point.y - CENTER.y, point.x - CENTER.x);
-    input.mouseSeen = true;
+    input.aimX = point.x;
+    input.aimY = point.y;
   });
-  canvas.addEventListener('mousedown', () => {
-    input.pulseQueued = true;
-    input.startQueued = true;
-  });
-  window.addEventListener('keydown', (event) => {
-    input.keysDown.add(event.code);
-    if (event.code === 'Space') {
-      input.pulseQueued = true;
+
+  canvas.addEventListener('mousedown', (event) => {
+    if (event.button === 0) {
+      const point = canvasPoint(event);
+      input.firing = true;
       input.startQueued = true;
-      event.preventDefault();
+      input.clicked = true;
+      input.clickX = point.x;
+      input.clickY = point.y;
+    } else if (event.button === 2) {
+      input.bombQueued = true;
     }
-    if (event.code === 'Enter') input.startQueued = true;
-    if (event.code === 'KeyR') input.restartQueued = true;
-    if (event.code === 'KeyP') input.pauseQueued = true;
   });
-  window.addEventListener('keyup', (event) => input.keysDown.delete(event.code));
+
+  window.addEventListener('mouseup', (event) => {
+    if (event.button === 0) input.firing = false;
+  });
+
+  canvas.addEventListener('contextmenu', (event) => {
+    event.preventDefault();
+  });
+
+  window.addEventListener('keydown', (event) => {
+    const { code } = event;
+    input.keysDown.add(code);
+
+    if (code === 'Space' || code === 'ShiftLeft' || code === 'ShiftRight') {
+      input.dashQueued = true;
+      if (code === 'Space') {
+        input.startQueued = true;
+        event.preventDefault();
+      }
+    }
+
+    if (code === 'KeyX') input.bombQueued = true;
+    if (code === 'Enter') input.startQueued = true;
+    if (code === 'KeyR') input.restartQueued = true;
+    if (code === 'KeyP') input.pauseQueued = true;
+    if (code === 'Digit1') input.chooseQueued = 0;
+    if (code === 'Digit2') input.chooseQueued = 1;
+    if (code === 'Digit3') input.chooseQueued = 2;
+  });
+
+  window.addEventListener('keyup', (event) => {
+    input.keysDown.delete(event.code);
+  });
+
+  window.addEventListener('blur', () => {
+    input.keysDown.clear();
+    input.firing = false;
+  });
+
   return input;
 }
 
 export function pollInput(input, dt) {
-  const turnRate = 3.4;
-  if (input.keysDown.has('KeyA') || input.keysDown.has('ArrowLeft')) input.shieldAngle -= turnRate * dt;
-  if (input.keysDown.has('KeyD') || input.keysDown.has('ArrowRight')) input.shieldAngle += turnRate * dt;
+  void dt;
+
+  const keys = input.keysDown;
+  const moveX =
+    (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) -
+    (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
+  const moveY =
+    (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0) -
+    (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0);
+
   const frame = {
-    shieldAngle: input.shieldAngle,
-    pulse: input.pulseQueued,
+    moveX,
+    moveY,
+    aimX: input.aimX,
+    aimY: input.aimY,
+    firing: input.firing,
+    dash: input.dashQueued,
+    bomb: input.bombQueued,
     start: input.startQueued,
     restart: input.restartQueued,
     pause: input.pauseQueued,
+    choose: input.chooseQueued,
+    clicked: input.clicked,
+    clickX: input.clickX,
+    clickY: input.clickY,
   };
-  input.pulseQueued = false;
+
+  input.dashQueued = false;
+  input.bombQueued = false;
   input.startQueued = false;
   input.restartQueued = false;
   input.pauseQueued = false;
+  input.chooseQueued = -1;
+  input.clicked = false;
+
   return frame;
 }

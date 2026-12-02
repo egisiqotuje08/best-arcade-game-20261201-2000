@@ -1,37 +1,45 @@
-# AEGIS ORBIT: aim-the-deflect shield feeds 4 gates — graze pays 25x, combo to x8, 6 asteroid kinds, spiral bursts from wave 5
-
+# NOVA DRIFT: twin-stick arena — dash-graze combo x8, 10 enemy kinds, boss every 5 waves, 10-upgrade draft
 ![make.fun bounty](https://make.fun/badge/best-arcade-game-20261201-2000.svg)
 ![rank](https://make.fun/badge/best-arcade-game-20261201-2000/egisiqotuje08/best-arcade-game-20261201-2000/rank.svg)
 ![reward](https://make.fun/badge/best-arcade-game-20261201-2000/egisiqotuje08/best-arcade-game-20261201-2000/reward.svg)
 
 An entry in make.fun's [best arcade game bounty](https://make.fun/bounty/best-arcade-game-20261201-2000).
 
-**Pre-judge gate vs house starter: 8/8 wins, +26 margin, zero blowout losses (GLM-5.3-flash, both orders).** A sharp autopilot survives to wave 10-17; a sluggish pilot dies at wave 2-3 — the difficulty curve is real.
+## The one rule: dash through danger
 
-## The one mechanic: the shield aims the deflect
-Asteroids fall inward from every side. Meet one with the orbiting shield arc and where it lands on the arc decides where it flies. Route it through one of 4 green collector gates for 10x combo; let it slip past the rim elsewhere for 2. Deflect late, after it crosses the red danger ring, and the GRAZE pays 25x. Combo x1-x8; a core hit resets it and costs 1 of 3 core lives. Pulse (Space/click) blasts the ring clear — charges are credits, +1 per wave. 6 asteroid kinds (drifter, splitter, speeder, comet at triple pay, shard, spiral burst from wave 5).
+Move, aim, and shoot while dodging the arena. Graze enemy fire and dash through danger to build your combo up to x8; point-blank kills pay double, while any hit resets the combo.
+
+Waves escalate with telegraphed spawns and formations. A boss appears every 5 waves, rotating among WARDEN-9, MAELSTROM, and VOIDBLOOM. After every wave, draft 1 of 3 upgrades from a 10-upgrade pool. Bombs use credits, with +1 credit per boss; the death screen names what destroyed you.
 
 ## Controls
 
-- Mouse — aim the shield arc (A/D or arrow keys rotate it instead)
-- Space / click — pulse blast (limited charges, +1 per wave)
-- P — pause · R — instant restart
+- WASD / arrow keys — move
+- Mouse — aim
+- Hold mouse button — fire
+- Space / Shift — dash
+- X / right-click — bomb
+- 1 / 2 / 3 or click — pick a draft upgrade
+- P — pause
+- R — instant restart
 
 ## Run it
 
-Serve the `game/` folder with any static file server and open `index.html` in a
-desktop browser. No network requests, no build step. `node serve.ts` serves it
-locally; `MAKEFUN_OUTPUT_DIR=out node main.ts` writes the hand-in (`game/`,
-`screenshots/`, `dossier.json`).
+Serve `game/` statically for play-testing with `node serve.ts`.
+
+Create the hand-in with `MAKEFUN_OUTPUT_DIR=out node main.ts`.
 
 ## Source layout
 
-- `game/src/config.js` — field geometry, palette, scoring and wave tuning
-- `game/src/random.js` — seeded random source
-- `game/src/world.js` — rules: shield, deflect aim, gates, graze, combo, waves, lives
-- `game/src/input.js` — mouse and keyboard state
-- `game/src/fx.js` — particles, impact flash rings, floating score text, pulse ring
-- `game/src/render.js` — canvas drawing: arena, sprites, HUD, panels
-- `game/src/audio.js` — procedural WebAudio sound effects
-- `game/src/shots.js` — autopilot and screenshot staging
-- `game/src/main.js` — browser loop wiring it together
+- `game/src/config.js` — game constants and tuning values.
+- `game/src/random.js` — random helpers for run events and spawns.
+- `game/src/world.js` — arena state, entities, and wave progression.
+- `game/src/combat.js` — firing, damage, dashes, bombs, and combo rules.
+- `game/src/enemies.js` — enemy kinds, formations, and boss behavior.
+- `game/src/input.js` — keyboard and mouse input handling.
+- `game/src/fx.js` — particles, impact effects, and screen shake.
+- `game/src/audio.js` — sound effects and audio feedback.
+- `game/src/ui.js` — shared canvas text, panel and shape helpers.
+- `game/src/screens.js` — title, pause, and game-over screens.
+- `game/src/render.js` — canvas rendering and visual composition.
+- `game/src/shots.js` — autopilot and screenshot staging (plays the real rules).
+- `game/src/main.js` — startup, game loop, and system coordination.

@@ -1,336 +1,342 @@
-// AEGIS ORBIT — the rules of the game, with no drawing and no DOM.
-// One job: advance the simulation one fixed step and report what happened
-// as events. The browser loop and the headless soak tests both drive this.
+// NOVA DRIFT world state and deterministic simulation.
+// Owns player movement, wave pacing, and upgrade flow.
 
-import { ARENA, CENTER, GATES, RULES, SCORE, ASTEROID_KINDS, waveQuota, spawnInterval, baseSpeed } from './config.js';
+import {
+  VIEW, ARENA, PLAYER, SCORE, COMBO, EVENTS, ENEMY_KINDS,
+  UPGRADES, UPGRADE_CARDS, waveBudget, spawnInterval, maxAlive,
+  isBossWave, enemyWeights, formationChance, upgradeById,
+} from './config.js';
 import { createRandom } from './random.js';
+import { createEnemy, spawnBoss, stepEnemy, stepBoss } from './enemies.js';
+import { stepCombat, checkWaveClear } from './combat.js';
 
-export const EVENT_DEFLECT = 'deflect';
-export const EVENT_COLLECT = 'collect';
-export const EVENT_GRAZE = 'graze';
-export const EVENT_ESCAPE = 'escape';
-export const EVENT_CORE_HIT = 'coreHit';
-export const EVENT_PULSE = 'pulse';
-export const EVENT_SPLIT = 'split';
-export const EVENT_WAVE_CLEAR = 'waveClear';
-export const EVENT_GAME_OVER = 'gameOver';
+const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+
+function freshPlayer() {
+  return {
+    x: 640, y: 470, vx: 0, vy: 0, angle: -Math.PI / 2,
+    radius: PLAYER.radius, fireTimer: 0, dashTimer: 0,
+    dashCooldown: 0, dashDx: 0, dashDy: -1, invulnFor: 0, dashId: 0,
+  };
+}
+
+function freshStats() {
+  return {
+    kills: 0, grazes: 0, dashThroughs: 0, shotsFired: 0,
+    shotsHit: 0, bossesKilled: 0, wavesCleared: 0,
+    damageTaken: 0, pointBlanks: 0,
+  };
+}
 
 export function createWorld(seed) {
   return {
-    random: createRandom(seed),
-    time: 0,
-    phase: 'title',
-    score: 0,
-    best: 0,
-    lives: RULES.startLives,
-    wave: 1,
-    combo: 0,
-    multiplier: 1,
-    pulseCharges: RULES.startPulseCharges,
-    shieldAngle: -Math.PI / 2,
-    asteroids: [],
-    events: [],
-    nextAsteroidId: 1,
-    spawnTimer: 0.4,
-    burstTimer: 12,
-    waveResolved: 0,
-    invulnerableFor: 0,
-    bannerFor: 0,
-    stats: { deflected: 0, collected: 0, grazed: 0, pulsed: 0, coreHits: 0, escaped: 0 },
+    seed, rng: createRandom(seed), time: 0, phase: 'title',
+    score: 0, best: 0, lives: PLAYER.startLives,
+    maxLives: PLAYER.maxLives, bombs: PLAYER.startBombs,
+    wave: 1, combo: 0, multiplier: 1, comboTimer: 0,
+    player: freshPlayer(),
+    enemies: [], bullets: [], enemyBullets: [], gems: [],
+    mines: [], telegraphs: [], boss: null,
+    spawnBudget: 0, spawnTimer: 0.5, upgrades: {},
+    draft: null, draftHover: 0, banner: null, deathReason: null,
+    events: [], nextId: 1, waveKills: 0, waveTookDamage: false,
+    stats: freshStats(),
+  };
+}
+
+export function derivePlayerStats(world) {
+  const u = world.upgrades;
+  return {
+    speed: PLAYER.speed * Math.pow(1.10, u.thrusters || 0),
+    fireRate: PLAYER.fireRate * Math.pow(1.18, u.rapid || 0),
+    bulletCount: 1 + (u.multishot || 0),
+    pierce: u.pierce || 0,
+    damage: PLAYER.bulletDamage + (u.damage || 0),
+    dashCooldown: PLAYER.dashCooldown * Math.pow(0.82, u.dashdrive || 0),
+    magnetRadius: PLAYER.magnetRadius + 45 * (u.magnet || 0),
+    comboDecay: COMBO.decaySeconds * Math.pow(1.25, u.comboengine || 0),
   };
 }
 
 export function startGame(world) {
-  world.phase = 'playing';
-  world.time = 0;
+  world.rng = createRandom(world.seed);
   world.score = 0;
-  world.lives = RULES.startLives;
-  world.wave = 1;
+  world.lives = PLAYER.startLives;
+  world.maxLives = PLAYER.maxLives;
+  world.bombs = PLAYER.startBombs;
   world.combo = 0;
   world.multiplier = 1;
-  world.pulseCharges = RULES.startPulseCharges;
-  world.asteroids = [];
+  world.comboTimer = 0;
+  world.time = 0;
+  world.enemies = [];
+  world.bullets = [];
+  world.enemyBullets = [];
+  world.gems = [];
+  world.mines = [];
+  world.telegraphs = [];
+  world.boss = null;
+  world.spawnBudget = 0;
+  world.spawnTimer = 0.5;
+  world.upgrades = {};
+  world.draft = null;
+  world.draftHover = 0;
+  world.banner = null;
+  world.deathReason = null;
   world.events = [];
-  world.spawnTimer = 0.4;
-  world.burstTimer = 12;
-  world.waveResolved = 0;
-  world.invulnerableFor = 0;
-  world.bannerFor = 1.6;
-  world.stats = { deflected: 0, collected: 0, grazed: 0, pulsed: 0, coreHits: 0, escaped: 0 };
+  world.nextId = 1;
+  world.waveKills = 0;
+  world.waveTookDamage = false;
+  world.stats = freshStats();
+  world.player = freshPlayer();
+  world.phase = 'playing';
+  startWave(world, 1);
 }
 
-export function angleDifference(a, b) {
-  let d = a - b;
-  while (d > Math.PI) d -= Math.PI * 2;
-  while (d < -Math.PI) d += Math.PI * 2;
-  return d;
-}
-
-export function asteroidDistance(asteroid) {
-  const dx = asteroid.x - CENTER.x;
-  const dy = asteroid.y - CENTER.y;
-  return Math.sqrt(dx * dx + dy * dy);
-}
-
-export function asteroidAngle(asteroid) {
-  return Math.atan2(asteroid.y - CENTER.y, asteroid.x - CENTER.x);
-}
-
-function bumpCombo(world) {
-  world.combo += 1;
-  world.multiplier = Math.min(SCORE.maxMultiplier, 1 + Math.floor(world.combo / SCORE.comboPerStep));
-}
-
-function resetCombo(world) {
-  world.combo = 0;
-  world.multiplier = 1;
-}
-
-function pickKind(world) {
-  const entries = [{ value: 'rock', weight: 46 }, { value: 'comet', weight: 5 }];
-  if (world.wave >= 2) entries.push({ value: 'drifter', weight: 20 });
-  if (world.wave >= 3) entries.push({ value: 'splitter', weight: 15 });
-  if (world.wave >= 4) entries.push({ value: 'speeder', weight: 14 });
-  return world.random.pickWeighted(entries);
-}
-
-function spawnAsteroid(world, angle, kind) {
-  const spec = ASTEROID_KINDS[kind];
-  const x = CENTER.x + Math.cos(angle) * ARENA.spawnRadius;
-  const y = CENTER.y + Math.sin(angle) * ARENA.spawnRadius;
-  const aim = angle + Math.PI + world.random.range(-0.055, 0.055);
-  const speed = baseSpeed(world.wave) * spec.speedFactor * world.random.range(0.9, 1.1);
-  world.asteroids.push({
-    id: world.nextAsteroidId++,
-    kind,
-    x,
-    y,
-    vx: Math.cos(aim) * speed,
-    vy: Math.sin(aim) * speed,
-    radius: spec.radius * world.random.range(0.85, 1.2),
-    spin: world.random.range(-1.6, 1.6),
-    rotation: world.random.range(0, Math.PI * 2),
-    wobblePhase: world.random.range(0, Math.PI * 2),
-    state: 'in',
-    dangerTime: 0,
-    wasExposed: false,
-    previousDistance: ARENA.spawnRadius,
-    splitDone: false,
-    pointsFactor: kind === 'comet' ? SCORE.cometFactor : 1,
-  });
-}
-
-function spawnBurst(world) {
-  const count = 6 + Math.floor(world.wave / 2);
-  const start = world.random.range(0, Math.PI * 2);
-  for (let i = 0; i < count; i++) {
-    spawnAsteroid(world, start + i * 0.42, pickKind(world));
+export function startWave(world, wave) {
+  world.wave = wave;
+  world.spawnBudget = waveBudget(wave);
+  world.spawnTimer = 0.7;
+  world.waveKills = 0;
+  world.waveTookDamage = false;
+  world.boss = null;
+  if (isBossWave(wave)) {
+    spawnBoss(world);
+    world.banner = { text: 'WAVE ' + wave, sub: 'BOSS: ' + world.boss.name, t: 2.4 };
+  } else {
+    world.banner = { text: 'WAVE ' + wave, sub: unlockText(wave), t: 1.8 };
   }
+  world.events.push({ type: EVENTS.waveStart, wave });
 }
 
-function deflectAsteroid(world, asteroid) {
-  const angle = asteroidAngle(asteroid);
-  const offset = angleDifference(angle, world.shieldAngle);
-  const outAngle = angle + offset * RULES.aimGain;
-  const speedNow = Math.sqrt(asteroid.vx * asteroid.vx + asteroid.vy * asteroid.vy);
-  const speed = Math.max(speedNow * RULES.deflectSpeedBoost, RULES.deflectMinSpeed);
-  asteroid.vx = Math.cos(outAngle) * speed;
-  asteroid.vy = Math.sin(outAngle) * speed;
-  asteroid.state = 'out';
-  world.stats.deflected += 1;
-  world.events.push({ type: EVENT_DEFLECT, x: asteroid.x, y: asteroid.y, points: 0 });
-  // A graze pays only for a genuine late save: the asteroid crossed the
-  // danger ring while the shield was pointed elsewhere, and the player
-  // rotated in to catch it at the last moment.
-  if (asteroid.wasExposed && asteroid.dangerTime > RULES.grazeDangerSeconds) {
-    const points = SCORE.graze * world.multiplier * asteroid.pointsFactor;
-    world.score += points;
-    world.stats.grazed += 1;
-    bumpCombo(world);
-    world.events.push({ type: EVENT_GRAZE, x: asteroid.x, y: asteroid.y, points });
+function unlockText(wave) {
+  const names = Object.values(ENEMY_KINDS)
+    .filter(kind => kind.unlock === wave)
+    .map(kind => kind.name);
+  if (names.length) return 'NEW THREAT: ' + names.join(' + ');
+  return wave === 1 ? 'MOVE · AIM · DASH THROUGH DANGER' : 'SURVIVE THE DRIFT';
+}
+
+export function rollUpgradeDraft(world) {
+  let pool = UPGRADES.filter(upgrade =>
+    (world.upgrades[upgrade.id] || 0) < upgrade.maxStacks &&
+    !(upgrade.id === 'plating' && world.maxLives >= PLAYER.maxLives)
+  );
+  const ids = [];
+  while (ids.length < 3 && pool.length) {
+    const entries = pool.map(upgrade => ({ value: upgrade.id, weight: upgrade.weight }));
+    const id = world.rng.pickWeighted(entries);
+    ids.push(id);
+    pool = pool.filter(upgrade => upgrade.id !== id);
   }
+  world.draft = ids;
+  world.draftHover = 0;
 }
 
-function gateAt(angle) {
-  for (const gate of GATES) {
-    if (Math.abs(angleDifference(angle, gate.angle)) <= gate.halfWidth) return gate;
+export function applyUpgradeChoice(world, index) {
+  if (!world.draft || index < 0 || index >= world.draft.length) return;
+  const id = world.draft[index];
+  world.upgrades[id] = (world.upgrades[id] || 0) + 1;
+  if (id === 'plating') {
+    world.maxLives = Math.min(PLAYER.maxLives, world.maxLives + 1);
+    world.lives = Math.min(world.maxLives, world.lives + 1);
   }
-  return null;
-}
-
-function collectCheck(world, asteroid, distance) {
-  if (asteroid.state !== 'out') return false;
-  if (asteroid.previousDistance < ARENA.rimRadius && distance >= ARENA.rimRadius) {
-    const gate = gateAt(asteroidAngle(asteroid));
-    if (gate) {
-      const points = SCORE.collect * world.multiplier * asteroid.pointsFactor;
-      world.score += points;
-      world.stats.collected += 1;
-      bumpCombo(world);
-      world.events.push({ type: EVENT_COLLECT, x: asteroid.x, y: asteroid.y, points });
-    } else {
-      world.score += SCORE.escape;
-      world.stats.escaped += 1;
-      world.events.push({ type: EVENT_ESCAPE, x: asteroid.x, y: asteroid.y, points: SCORE.escape });
-    }
-    world.waveResolved += 1;
-    return true;
+  if (id === 'bombbay') {
+    world.bombs = Math.min(PLAYER.maxBombs, world.bombs + 1);
   }
-  return false;
-}
-
-function coreHitCheck(world, asteroid, distance) {
-  if (asteroid.state !== 'in') return false;
-  if (distance > ARENA.coreRadius + asteroid.radius * 0.72) return false;
-  world.waveResolved += 1;
-  if (world.invulnerableFor > 0) return true;
-  world.lives -= 1;
-  world.stats.coreHits += 1;
-  resetCombo(world);
-  world.invulnerableFor = RULES.invulnerableSeconds;
   world.events.push({
-    type: EVENT_CORE_HIT,
-    x: asteroid.x,
-    y: asteroid.y,
-    points: 0,
-    reason: 'asteroid slipped past the shield ring',
+    type: EVENTS.upgradeChosen, id, name: upgradeById(id).name,
   });
-  if (world.lives <= 0) {
-    world.phase = 'over';
-    world.best = Math.max(world.best, world.score);
-    world.events.push({ type: EVENT_GAME_OVER, x: CENTER.x, y: CENTER.y, points: world.score });
-  }
-  return true;
+  world.draft = null;
+  startWave(world, world.wave + 1);
+  world.phase = 'playing';
 }
 
-function splitCheck(world, asteroid, distance) {
-  if (asteroid.kind !== 'splitter' || asteroid.splitDone || asteroid.state !== 'in') return false;
-  if (distance > ARENA.splitRadius) return false;
-  asteroid.splitDone = true;
-  const angle = asteroidAngle(asteroid);
-  for (const lean of [-0.13, 0.13]) {
-    const shardAngle = angle + lean;
-    const speed = baseSpeed(world.wave) * ASTEROID_KINDS.shard.speedFactor;
-    world.asteroids.push({
-      id: world.nextAsteroidId++,
-      kind: 'shard',
-      x: CENTER.x + Math.cos(shardAngle) * distance,
-      y: CENTER.y + Math.sin(shardAngle) * distance,
-      vx: Math.cos(shardAngle + Math.PI) * speed,
-      vy: Math.sin(shardAngle + Math.PI) * speed,
-      radius: ASTEROID_KINDS.shard.radius,
-      spin: world.random.range(-3, 3),
-      rotation: world.random.range(0, Math.PI * 2),
-      wobblePhase: 0,
-      state: 'in',
-      dangerTime: 0,
-      previousDistance: distance,
-      splitDone: true,
-      pointsFactor: 1,
-    });
+export function upgradeCardAt(world, x, y) {
+  const totalW = 3 * UPGRADE_CARDS.w + 2 * UPGRADE_CARDS.gap;
+  const x0 = (VIEW.width - totalW) / 2;
+  for (let i = 0; i < 3; i++) {
+    const rx = x0 + i * (UPGRADE_CARDS.w + UPGRADE_CARDS.gap);
+    if (x >= rx && x <= rx + UPGRADE_CARDS.w &&
+        y >= UPGRADE_CARDS.y && y <= UPGRADE_CARDS.y + UPGRADE_CARDS.h) return i;
   }
-  world.waveResolved += 1;
-  world.events.push({ type: EVENT_SPLIT, x: asteroid.x, y: asteroid.y, points: 0 });
-  return true;
+  return -1;
 }
 
-function firePulse(world) {
-  if (world.pulseCharges <= 0) return;
-  world.pulseCharges -= 1;
-  let kills = 0;
-  world.asteroids = world.asteroids.filter((asteroid) => {
-    if (asteroidDistance(asteroid) <= ARENA.pulseRadius) {
-      kills += 1;
-      world.waveResolved += 1;
-      return false;
-    }
-    return true;
-  });
-  world.score += kills * SCORE.pulseKill;
-  world.stats.pulsed += kills;
-  world.events.push({ type: EVENT_PULSE, x: CENTER.x, y: CENTER.y, points: kills * SCORE.pulseKill, kills });
-}
-
-function advanceWaveIfReady(world) {
-  if (world.waveResolved < waveQuota(world.wave)) return;
-  world.wave += 1;
-  world.waveResolved = 0;
-  world.pulseCharges = Math.min(RULES.maxPulseCharges, world.pulseCharges + 1);
-  if (world.wave % RULES.lifeEveryWaves === 0) {
-    world.lives = Math.min(RULES.maxLives, world.lives + 1);
-  }
-  world.bannerFor = 1.6;
-  world.events.push({ type: EVENT_WAVE_CLEAR, x: CENTER.x, y: CENTER.y, points: 0, wave: world.wave });
+export function visibleThreats(world) {
+  return world.enemies.filter(enemy => !enemy.dead).length +
+    (world.boss ? 1 : 0) + world.telegraphs.length;
 }
 
 export function stepWorld(world, dt, input) {
   world.events = [];
-  if (world.phase !== 'playing') return;
+  if (world.phase === 'title' || world.phase === 'over') return;
+
+  if (world.phase === 'upgrade') {
+    const hover = upgradeCardAt(world, input.aimX, input.aimY);
+    if (hover >= 0) world.draftHover = hover;
+    if (input.choose >= 0) applyUpgradeChoice(world, input.choose);
+    else if (input.clicked) {
+      const index = upgradeCardAt(world, input.clickX, input.clickY);
+      if (index >= 0) applyUpgradeChoice(world, index);
+    }
+    return;
+  }
+
   world.time += dt;
-  world.shieldAngle = input.shieldAngle;
-  if (world.invulnerableFor > 0) world.invulnerableFor -= dt;
-  if (world.bannerFor > 0) world.bannerFor -= dt;
-  if (input.pulse) firePulse(world);
-
-  world.spawnTimer -= dt;
-  if (world.spawnTimer <= 0) {
-    spawnAsteroid(world, world.random.range(0, Math.PI * 2), pickKind(world));
-    world.spawnTimer = spawnInterval(world.wave) * world.random.range(0.75, 1.25);
+  if (world.banner) {
+    world.banner.t -= dt;
+    if (world.banner.t <= 0) world.banner = null;
   }
-  if (world.wave >= 5) {
-    world.burstTimer -= dt;
-    if (world.burstTimer <= 0) {
-      spawnBurst(world);
-      world.burstTimer = world.random.range(13, 17);
-    }
+  world.comboTimer -= dt;
+  if (world.comboTimer <= 0) {
+    world.combo = 0;
+    world.multiplier = 1;
   }
 
-  const survivors = [];
-  for (const asteroid of world.asteroids) {
-    asteroid.previousDistance = asteroidDistance(asteroid);
-    if (asteroid.kind === 'drifter' && asteroid.state === 'in') {
-      asteroid.wobblePhase += dt * 3.1;
-      const angle = asteroidAngle(asteroid);
-      const sway = Math.sin(asteroid.wobblePhase) * 30 * dt;
-      asteroid.x += -Math.sin(angle) * sway;
-      asteroid.y += Math.cos(angle) * sway;
-    }
-    asteroid.x += asteroid.vx * dt;
-    asteroid.y += asteroid.vy * dt;
-    asteroid.rotation += asteroid.spin * dt;
-    const distance = asteroidDistance(asteroid);
-    if (asteroid.state === 'in' && distance < ARENA.dangerRadius) {
-      asteroid.dangerTime += dt;
-      const offShield = Math.abs(angleDifference(asteroidAngle(asteroid), world.shieldAngle)) > ARENA.shieldArcHalf;
-      if (offShield) asteroid.wasExposed = true;
-    }
+  const stats = derivePlayerStats(world);
+  const p = world.player;
+  p.angle = Math.atan2(input.aimY - p.y, input.aimX - p.x);
+  const moveLen = Math.hypot(input.moveX, input.moveY);
+  const scale = moveLen > 1 ? 1 / moveLen : 1;
+  const mx = moveLen > 0 ? input.moveX * scale : 0;
+  const my = moveLen > 0 ? input.moveY * scale : 0;
 
-    if (splitCheck(world, asteroid, distance)) continue;
-    if (coreHitCheck(world, asteroid, distance)) continue;
-
-    if (asteroid.state === 'in') {
-      const radialIn = distance < asteroid.previousDistance;
-      const inShieldBand = distance >= ARENA.shieldRadius - 18 && distance <= ARENA.shieldRadius + 20;
-      const angularReach = ARENA.shieldArcHalf + Math.atan2(asteroid.radius, Math.max(distance, 1)) * 0.7;
-      const onShield = Math.abs(angleDifference(asteroidAngle(asteroid), world.shieldAngle)) <= angularReach;
-      if (radialIn && inShieldBand && onShield) deflectAsteroid(world, asteroid);
+  p.dashCooldown -= dt;
+  p.invulnFor -= dt;
+  if (input.dash && p.dashCooldown <= 0 && p.dashTimer <= 0) {
+    let dx, dy;
+    if (moveLen > 0.1) {
+      const len = Math.hypot(mx, my);
+      dx = mx / len;
+      dy = my / len;
+    } else {
+      dx = Math.cos(p.angle);
+      dy = Math.sin(p.angle);
     }
-
-    if (collectCheck(world, asteroid, distance)) continue;
-    if (distance > ARENA.removeRadius) {
-      world.waveResolved += 1;
-      continue;
-    }
-    survivors.push(asteroid);
+    p.dashDx = dx;
+    p.dashDy = dy;
+    p.dashTimer = PLAYER.dashTime;
+    p.dashCooldown = stats.dashCooldown;
+    p.invulnFor = Math.max(p.invulnFor, PLAYER.dashInvuln);
+    p.dashId++;
+    world.events.push({ type: EVENTS.dash, x: p.x, y: p.y, dx, dy });
   }
-  world.asteroids = survivors;
-  advanceWaveIfReady(world);
+
+  if (p.dashTimer > 0) {
+    p.vx = p.dashDx * PLAYER.dashSpeed;
+    p.vy = p.dashDy * PLAYER.dashSpeed;
+    p.dashTimer -= dt;
+  } else {
+    p.vx = mx * stats.speed;
+    p.vy = my * stats.speed;
+  }
+  p.x = clamp(p.x + p.vx * dt, ARENA.left + p.radius, ARENA.right - p.radius);
+  p.y = clamp(p.y + p.vy * dt, ARENA.top + p.radius, ARENA.bottom - p.radius);
+
+  p.fireTimer -= dt;
+  if (input.firing && p.fireTimer <= 0) {
+    p.fireTimer = 1 / stats.fireRate;
+    for (let i = 0; i < stats.bulletCount; i++) {
+      const angle = p.angle + (i - (stats.bulletCount - 1) / 2) * 0.07;
+      const vx = Math.cos(angle), vy = Math.sin(angle);
+      world.bullets.push({
+        id: world.nextId++, x: p.x + vx * 18, y: p.y + vy * 18,
+        vx: vx * PLAYER.bulletSpeed, vy: vy * PLAYER.bulletSpeed,
+        radius: PLAYER.bulletRadius, pierce: stats.pierce,
+        hitIds: [], damage: stats.damage, life: 1.5, dead: false,
+      });
+    }
+    world.stats.shotsFired += stats.bulletCount;
+    world.events.push({ type: EVENTS.shoot, x: p.x, y: p.y, angle: p.angle });
+  }
+
+  if (world.spawnBudget > 0) {
+    world.spawnTimer -= dt;
+    if (world.spawnTimer <= 0 && visibleThreats(world) < maxAlive(world.wave)) {
+      spawnEvent(world);
+      world.spawnTimer = spawnInterval(world.wave) * world.rng.range(0.7, 1.3);
+    }
+  }
+
+  for (const telegraph of world.telegraphs) {
+    telegraph.t -= dt;
+    if (telegraph.t <= 0) {
+      world.enemies.push(createEnemy(telegraph.kind, telegraph.x, telegraph.y, world));
+      telegraph.done = true;
+    }
+  }
+  world.telegraphs = world.telegraphs.filter(telegraph => !telegraph.done);
+
+  stepBoss(world, dt);
+  for (const enemy of world.enemies) {
+    if (!enemy.dead) stepEnemy(world, enemy, dt);
+  }
+  stepCombat(world, dt, input);
+  checkWaveClear(world);
 }
 
-export function visibleThreats(world) {
-  return world.asteroids.filter((asteroid) => asteroidDistance(asteroid) < 445).length;
+function spawnEvent(world) {
+  const { rng, wave } = world;
+  if (rng.chance(formationChance(wave)) && world.spawnBudget >= 5) {
+    const pattern = rng.int(0, 2);
+    const p = world.player;
+    if (pattern === 0) {
+      for (let k = 0; k < 6; k++) {
+        if (world.spawnBudget < ENEMY_KINDS.stinger.cost) break;
+        const angle = k * Math.PI / 3 + rng.range(0, 1);
+        const x = clamp(p.x + Math.cos(angle) * 330, ARENA.left + 30, ARENA.right - 30);
+        const y = clamp(p.y + Math.sin(angle) * 330, ARENA.top + 30, ARENA.bottom - 30);
+        if (!addTelegraph(world, 'stinger', x, y)) break;
+      }
+    } else if (pattern === 1) {
+      for (let k = 0; k < 5; k++) {
+        if (world.spawnBudget < ENEMY_KINDS.weaver.cost) break;
+        const x = clamp(
+          (ARENA.left + ARENA.right) / 2 + (k - 2) * 110 + rng.range(-20, 20),
+          ARENA.left + 30, ARENA.right - 30,
+        );
+        if (!addTelegraph(world, 'weaver', x, ARENA.top + 46)) break;
+      }
+    } else if (addTelegraph(world, 'rammer', ARENA.left + 40, p.y)) {
+      addTelegraph(world, 'rammer', ARENA.right - 40, p.y);
+    }
+    return;
+  }
+
+  let kind = rng.pickWeighted(enemyWeights(wave));
+  if (ENEMY_KINDS[kind].cost > world.spawnBudget) kind = 'stinger';
+  const point = edgePoint(world);
+  addTelegraph(world, kind, point.x, point.y);
 }
 
-export function crowdedNearCore(world) {
-  return world.asteroids.filter((asteroid) => asteroidDistance(asteroid) < ARENA.pulseRadius).length;
+function addTelegraph(world, kind, x, y) {
+  const cost = ENEMY_KINDS[kind].cost;
+  if (world.spawnBudget < cost) return false;
+  world.telegraphs.push({ kind, x, y, t: 0.55, done: false });
+  world.spawnBudget -= cost;
+  world.events.push({ type: EVENTS.spawnTelegraph, x, y, kind });
+  return true;
+}
+
+function edgePoint(world) {
+  const { rng } = world;
+  const p = world.player;
+  const left = ARENA.left + 26, right = ARENA.right - 26;
+  const top = ARENA.top + 26, bottom = ARENA.bottom - 26;
+  for (let i = 0; i < 8; i++) {
+    let x, y;
+    switch (rng.int(0, 3)) {
+      case 0: x = rng.range(left, right); y = top; break;
+      case 1: x = right; y = rng.range(top, bottom); break;
+      case 2: x = rng.range(left, right); y = bottom; break;
+      default: x = left; y = rng.range(top, bottom); break;
+    }
+    if (Math.hypot(x - p.x, y - p.y) >= 240) return { x, y };
+  }
+  const midX = (ARENA.left + ARENA.right) / 2;
+  const midY = (ARENA.top + ARENA.bottom) / 2;
+  return {
+    x: p.x < midX ? right : left,
+    y: p.y < midY ? bottom : top,
+  };
 }
