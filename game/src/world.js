@@ -1,342 +1,503 @@
-// NOVA DRIFT world state and deterministic simulation.
-// Owns player movement, wave pacing, and upgrade flow.
+// NOVA DRIFT
+// The arena itself: run state, wave direction, spawn telegraphs, and the
+// between-wave upgrade draft. Combat judges collisions; this module directs.
 
 import {
-  VIEW, ARENA, PLAYER, SCORE, COMBO, EVENTS, ENEMY_KINDS,
-  UPGRADES, UPGRADE_CARDS, waveBudget, spawnInterval, maxAlive,
-  isBossWave, enemyWeights, formationChance, upgradeById,
+  ARENA, ENEMY_KINDS, EVENTS, PLAYER, SCORE, UPGRADES, UPGRADE_CARDS, VIEW,
+  enemyWeights, formationChance, isBossWave, maxAlive, spawnInterval,
+  upgradeById, waveBudget,
 } from './config.js';
 import { createRandom } from './random.js';
-import { createEnemy, spawnBoss, stepEnemy, stepBoss } from './enemies.js';
-import { stepCombat, checkWaveClear } from './combat.js';
+import {
+  computeStats, decayCombo, addScore, stepBullets, stepContact,
+  stepDashThrough, stepEnemyBullets, stepGems, stepMines, stepPlayer,
+  tryBomb, tryFire,
+} from './combat.js';
+import { createEnemy, spawnBoss, stepBoss, stepEnemy } from './enemies.js';
 
-const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+const TAU = Math.PI * 2;
+const SPAWN_TELEGRAPH_SECONDS = 0.7;
+const BANNER_SECONDS = 2.2;
 
-function freshPlayer() {
+function makePlayer() {
   return {
-    x: 640, y: 470, vx: 0, vy: 0, angle: -Math.PI / 2,
-    radius: PLAYER.radius, fireTimer: 0, dashTimer: 0,
-    dashCooldown: 0, dashDx: 0, dashDy: -1, invulnFor: 0, dashId: 0,
+    x: VIEW.width / 2,
+    y: (ARENA.top + ARENA.bottom) / 2,
+    vx: 0,
+    vy: 0,
+    angle: -Math.PI / 2,
+    radius: PLAYER.radius,
+    dashTimer: 0,
+    dashCooldown: 0,
+    dashDirX: 0,
+    dashDirY: -1,
+    dashId: 0,
+    invulnFor: 0,
+    fireT: 0,
+    thrust: 0,
   };
 }
 
-function freshStats() {
+function makeStats() {
   return {
-    kills: 0, grazes: 0, dashThroughs: 0, shotsFired: 0,
-    shotsHit: 0, bossesKilled: 0, wavesCleared: 0,
-    damageTaken: 0, pointBlanks: 0,
+    kills: 0,
+    bossesKilled: 0,
+    shotsFired: 0,
+    shotsHit: 0,
+    grazes: 0,
+    dashThroughs: 0,
+    bombsUsed: 0,
+    wavesCleared: 0,
   };
 }
 
-export function createWorld(seed) {
-  return {
-    seed, rng: createRandom(seed), time: 0, phase: 'title',
-    score: 0, best: 0, lives: PLAYER.startLives,
-    maxLives: PLAYER.maxLives, bombs: PLAYER.startBombs,
-    wave: 1, combo: 0, multiplier: 1, comboTimer: 0,
-    player: freshPlayer(),
-    enemies: [], bullets: [], enemyBullets: [], gems: [],
-    mines: [], telegraphs: [], boss: null,
-    spawnBudget: 0, spawnTimer: 0.5, upgrades: {},
-    draft: null, draftHover: 0, banner: null, deathReason: null,
-    events: [], nextId: 1, waveKills: 0, waveTookDamage: false,
-    stats: freshStats(),
+export function createWorld(seed = 7) {
+  const world = {
+    seed,
+    rng: createRandom(seed),
+    phase: 'title',
+    time: 0,
+    nextId: 1,
+    player: makePlayer(),
+    enemies: [],
+    boss: null,
+    bullets: [],
+    enemyBullets: [],
+    gems: [],
+    mines: [],
+    telegraphs: [],
+    score: 0,
+    best: 0,
+    lives: PLAYER.startLives,
+    maxLives: PLAYER.startLives,
+    bombs: PLAYER.startBombs,
+    wave: 1,
+    combo: 0,
+    comboTimer: 0,
+    multiplier: 1,
+    upgrades: {},
+    draft: [],
+    draftHover: 0,
+    banner: null,
+    events: [],
+    stats: makeStats(),
+    deathReason: null,
+    killer: '',
+    waveHitTaken: false,
+    budgetLeft: 0,
+    spawnT: 0,
+    waveActive: false,
   };
+  return world;
 }
 
+function emit(world, event) {
+  world.events.push(event);
+}
+
+function setBanner(world, text, sub = '') {
+  world.banner = { text, sub, t: BANNER_SECONDS };
+}
+
+function stepBanner(world, dt) {
+  if (!world.banner) return;
+  world.banner.t -= dt;
+  if (world.banner.t <= 0) world.banner = null;
+}
+
+// Derived numbers the screens and renderer read alongside the raw stack.
 export function derivePlayerStats(world) {
-  const u = world.upgrades;
+  const stats = computeStats(world);
   return {
-    speed: PLAYER.speed * Math.pow(1.10, u.thrusters || 0),
-    fireRate: PLAYER.fireRate * Math.pow(1.18, u.rapid || 0),
-    bulletCount: 1 + (u.multishot || 0),
-    pierce: u.pierce || 0,
-    damage: PLAYER.bulletDamage + (u.damage || 0),
-    dashCooldown: PLAYER.dashCooldown * Math.pow(0.82, u.dashdrive || 0),
-    magnetRadius: PLAYER.magnetRadius + 45 * (u.magnet || 0),
-    comboDecay: COMBO.decaySeconds * Math.pow(1.25, u.comboengine || 0),
+    ...stats,
+    lives: world.lives,
+    bombs: world.bombs,
+    comboDecaySeconds: stats.comboDecay,
+    multiplier: world.multiplier,
+    combo: world.combo,
   };
+}
+
+// Everything currently able to hurt the player, in one flat list. The
+// autopilot steers by it and the staging code counts it.
+export function visibleThreats(world) {
+  const threats = [];
+  for (const enemy of world.enemies) {
+    if (enemy.dead) continue;
+    threats.push({
+      id: enemy.id, kind: enemy.kind, x: enemy.x, y: enemy.y,
+      vx: enemy.vx, vy: enemy.vy, radius: enemy.radius, hp: enemy.hp,
+    });
+  }
+  if (world.boss && !world.boss.dead) {
+    threats.push({
+      id: world.boss.id, kind: 'boss', x: world.boss.x, y: world.boss.y,
+      vx: world.boss.vx, vy: world.boss.vy, radius: world.boss.radius,
+      hp: world.boss.hp,
+    });
+  }
+  for (const bullet of world.enemyBullets) {
+    if (bullet.dead) continue;
+    threats.push({
+      id: bullet.id, kind: 'bullet', x: bullet.x, y: bullet.y,
+      vx: bullet.vx, vy: bullet.vy, radius: bullet.radius, hp: 1,
+    });
+  }
+  for (const mine of world.mines) {
+    if (mine.dead) continue;
+    threats.push({
+      id: mine.id, kind: 'mine', x: mine.x, y: mine.y,
+      vx: 0, vy: 0, radius: mine.radius, hp: mine.hp,
+    });
+  }
+  return threats;
+}
+
+// Card geometry has two callers: the draft screen asks for a card rectangle
+// by index, while the world asks which card a point lands on. Support both.
+function cardRect(index) {
+  const totalW = 3 * UPGRADE_CARDS.w + 2 * UPGRADE_CARDS.gap;
+  const x0 = (VIEW.width - totalW) / 2;
+  return {
+    x: x0 + index * (UPGRADE_CARDS.w + UPGRADE_CARDS.gap),
+    y: UPGRADE_CARDS.y,
+    w: UPGRADE_CARDS.w,
+    h: UPGRADE_CARDS.h,
+    width: UPGRADE_CARDS.w,
+    height: UPGRADE_CARDS.h,
+  };
+}
+
+export function upgradeCardAt(a, b, c) {
+  if (typeof a === 'number' && b === undefined) {
+    return cardRect(Math.max(0, Math.min(2, Math.floor(a))));
+  }
+  const world = a;
+  if (c === undefined && typeof b === 'number') {
+    return cardRect(Math.max(0, Math.min(2, Math.floor(b))));
+  }
+  const x = b;
+  const y = c;
+  const count = world && Array.isArray(world.draft) ? world.draft.length : 3;
+  for (let i = 0; i < count; i += 1) {
+    const rect = cardRect(i);
+    if (x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 export function startGame(world) {
   world.rng = createRandom(world.seed);
-  world.score = 0;
-  world.lives = PLAYER.startLives;
-  world.maxLives = PLAYER.maxLives;
-  world.bombs = PLAYER.startBombs;
-  world.combo = 0;
-  world.multiplier = 1;
-  world.comboTimer = 0;
-  world.time = 0;
+  world.nextId = 1;
+  world.player = makePlayer();
   world.enemies = [];
+  world.boss = null;
   world.bullets = [];
   world.enemyBullets = [];
   world.gems = [];
   world.mines = [];
   world.telegraphs = [];
-  world.boss = null;
-  world.spawnBudget = 0;
-  world.spawnTimer = 0.5;
+  world.score = 0;
+  world.lives = PLAYER.startLives;
+  world.maxLives = PLAYER.startLives;
+  world.bombs = PLAYER.startBombs;
+  world.combo = 0;
+  world.comboTimer = 0;
+  world.multiplier = 1;
   world.upgrades = {};
-  world.draft = null;
+  world.draft = [];
   world.draftHover = 0;
-  world.banner = null;
+  world.stats = makeStats();
   world.deathReason = null;
-  world.events = [];
-  world.nextId = 1;
-  world.waveKills = 0;
-  world.waveTookDamage = false;
-  world.stats = freshStats();
-  world.player = freshPlayer();
+  world.killer = '';
   world.phase = 'playing';
   startWave(world, 1);
+  return world;
 }
 
-export function startWave(world, wave) {
+function startWave(world, wave) {
   world.wave = wave;
-  world.spawnBudget = waveBudget(wave);
-  world.spawnTimer = 0.7;
-  world.waveKills = 0;
-  world.waveTookDamage = false;
-  world.boss = null;
+  world.waveHitTaken = false;
+  world.budgetLeft = waveBudget(wave);
+  world.spawnT = 0.55;
+  world.waveActive = true;
+  world.telegraphs = [];
+  world.bullets = [];
+  world.enemyBullets = [];
+  emit(world, { type: EVENTS.waveStart, wave });
   if (isBossWave(wave)) {
-    spawnBoss(world);
-    world.banner = { text: 'WAVE ' + wave, sub: 'BOSS: ' + world.boss.name, t: 2.4 };
+    const boss = spawnBoss(world);
+    setBanner(world, `WAVE ${wave}`, `BOSS — ${boss.name}`);
   } else {
-    world.banner = { text: 'WAVE ' + wave, sub: unlockText(wave), t: 1.8 };
+    setBanner(world, `WAVE ${wave}`, wave === 1 ? 'SURVIVE THE DRIFT' : '');
   }
-  world.events.push({ type: EVENTS.waveStart, wave });
 }
 
-function unlockText(wave) {
-  const names = Object.values(ENEMY_KINDS)
-    .filter(kind => kind.unlock === wave)
-    .map(kind => kind.name);
-  if (names.length) return 'NEW THREAT: ' + names.join(' + ');
-  return wave === 1 ? 'MOVE · AIM · DASH THROUGH DANGER' : 'SURVIVE THE DRIFT';
-}
-
-export function rollUpgradeDraft(world) {
-  let pool = UPGRADES.filter(upgrade =>
-    (world.upgrades[upgrade.id] || 0) < upgrade.maxStacks &&
-    !(upgrade.id === 'plating' && world.maxLives >= PLAYER.maxLives)
-  );
-  const ids = [];
-  while (ids.length < 3 && pool.length) {
-    const entries = pool.map(upgrade => ({ value: upgrade.id, weight: upgrade.weight }));
-    const id = world.rng.pickWeighted(entries);
-    ids.push(id);
-    pool = pool.filter(upgrade => upgrade.id !== id);
+function spawnPosition(world) {
+  const player = world.player;
+  let best = null;
+  let bestDist = -1;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const edge = world.rng.int(0, 3);
+    let x;
+    let y;
+    if (edge === 0) {
+      x = world.rng.range(ARENA.left + 30, ARENA.right - 30);
+      y = ARENA.top + 34;
+    } else if (edge === 1) {
+      x = world.rng.range(ARENA.left + 30, ARENA.right - 30);
+      y = ARENA.bottom - 34;
+    } else if (edge === 2) {
+      x = ARENA.left + 34;
+      y = world.rng.range(ARENA.top + 30, ARENA.bottom - 30);
+    } else {
+      x = ARENA.right - 34;
+      y = world.rng.range(ARENA.top + 30, ARENA.bottom - 30);
+    }
+    const dist = Math.hypot(x - player.x, y - player.y);
+    if (dist > bestDist) {
+      bestDist = dist;
+      best = { x, y };
+    }
+    if (dist >= 240) return { x, y };
   }
-  world.draft = ids;
-  world.draftHover = 0;
+  return best;
 }
 
-export function applyUpgradeChoice(world, index) {
-  if (!world.draft || index < 0 || index >= world.draft.length) return;
+function queueSpawn(world, kind, x, y) {
+  const spec = ENEMY_KINDS[kind];
+  world.telegraphs.push({
+    id: world.nextId++,
+    kind,
+    x,
+    y,
+    radius: spec.radius,
+    t: SPAWN_TELEGRAPH_SECONDS,
+    maxT: SPAWN_TELEGRAPH_SECONDS,
+  });
+  emit(world, { type: EVENTS.spawnTelegraph, x, y, kind });
+}
+
+function queueFormation(world, kind) {
+  const anchor = spawnPosition(world);
+  const count = world.rng.int(3, 5);
+  const baseAngle = world.rng.range(0, TAU);
+  const spacing = 44;
+  let spent = 0;
+  for (let i = 0; i < count; i += 1) {
+    const offset = (i - (count - 1) / 2) * spacing;
+    const x = anchor.x + Math.cos(baseAngle) * offset;
+    const y = anchor.y + Math.sin(baseAngle) * offset;
+    const clampedX = Math.max(ARENA.left + 24, Math.min(ARENA.right - 24, x));
+    const clampedY = Math.max(ARENA.top + 24, Math.min(ARENA.bottom - 24, y));
+    queueSpawn(world, kind, clampedX, clampedY);
+    spent += ENEMY_KINDS[kind].cost;
+  }
+  return spent;
+}
+
+// The spawn director spends the wave budget through telegraphed arrivals,
+// sometimes as a formation, never past the alive cap.
+function stepSpawning(world, dt) {
+  for (let i = world.telegraphs.length - 1; i >= 0; i -= 1) {
+    const mark = world.telegraphs[i];
+    mark.t -= dt;
+    if (mark.t <= 0) {
+      world.telegraphs.splice(i, 1);
+      world.enemies.push(createEnemy(mark.kind, mark.x, mark.y, world));
+    }
+  }
+
+  if (world.budgetLeft <= 0) return;
+  world.spawnT -= dt;
+  if (world.spawnT > 0) return;
+  world.spawnT = spawnInterval(world.wave);
+
+  const alive = world.enemies.filter((enemy) => !enemy.dead).length
+    + world.telegraphs.length;
+  if (alive >= maxAlive(world.wave)) return;
+
+  const weights = enemyWeights(world.wave);
+  if (!weights.length) return;
+
+  if (world.rng.chance(formationChance(world.wave))) {
+    const cheapKinds = weights.filter(
+      (entry) => ENEMY_KINDS[entry.value].cost <= 2,
+    );
+    const kind = world.rng.pickWeighted(cheapKinds.length ? cheapKinds : weights);
+    if (kind && ENEMY_KINDS[kind].cost * 3 <= world.budgetLeft) {
+      world.budgetLeft -= queueFormation(world, kind);
+      return;
+    }
+  }
+
+  const kind = world.rng.pickWeighted(weights);
+  if (!kind) return;
+  const cost = ENEMY_KINDS[kind].cost;
+  if (cost > world.budgetLeft) {
+    const affordable = weights.filter(
+      (entry) => ENEMY_KINDS[entry.value].cost <= world.budgetLeft,
+    );
+    if (!affordable.length) {
+      world.budgetLeft = 0;
+      return;
+    }
+    const fallback = world.rng.pickWeighted(affordable);
+    const spot = spawnPosition(world);
+    queueSpawn(world, fallback, spot.x, spot.y);
+    world.budgetLeft -= ENEMY_KINDS[fallback].cost;
+    return;
+  }
+  const spot = spawnPosition(world);
+  queueSpawn(world, kind, spot.x, spot.y);
+  world.budgetLeft -= cost;
+}
+
+function availableUpgrades(world) {
+  return UPGRADES.filter((upgrade) => {
+    const owned = Math.floor(Number(world.upgrades[upgrade.id]) || 0);
+    return owned < upgrade.maxStacks;
+  });
+}
+
+// Draft three distinct cards, weighted, from whatever is not yet maxed.
+function rollDraft(world) {
+  const pool = availableUpgrades(world).map((upgrade) => ({
+    value: upgrade.id,
+    weight: upgrade.weight,
+  }));
+  const draft = [];
+  while (draft.length < 3 && pool.length) {
+    const picked = world.rng.pickWeighted(pool);
+    if (!picked) break;
+    draft.push(picked);
+    const index = pool.findIndex((entry) => entry.value === picked);
+    if (index >= 0) pool.splice(index, 1);
+  }
+  while (draft.length < 3) draft.push('bombbay');
+  return draft;
+}
+
+function applyUpgrade(world, index) {
   const id = world.draft[index];
-  world.upgrades[id] = (world.upgrades[id] || 0) + 1;
+  if (!id) return false;
+  const upgrade = upgradeById(id);
+  world.upgrades[id] = Math.floor(Number(world.upgrades[id]) || 0) + 1;
   if (id === 'plating') {
     world.maxLives = Math.min(PLAYER.maxLives, world.maxLives + 1);
     world.lives = Math.min(world.maxLives, world.lives + 1);
-  }
-  if (id === 'bombbay') {
+  } else if (id === 'bombbay') {
     world.bombs = Math.min(PLAYER.maxBombs, world.bombs + 1);
   }
-  world.events.push({
-    type: EVENTS.upgradeChosen, id, name: upgradeById(id).name,
+  emit(world, {
+    type: EVENTS.upgradeChosen,
+    name: upgrade ? upgrade.name : id.toUpperCase(),
+    id,
   });
-  world.draft = null;
-  startWave(world, world.wave + 1);
+  world.draft = [];
+  world.draftHover = 0;
   world.phase = 'playing';
-}
-
-export function upgradeCardAt(world, x, y) {
-  const totalW = 3 * UPGRADE_CARDS.w + 2 * UPGRADE_CARDS.gap;
-  const x0 = (VIEW.width - totalW) / 2;
-  for (let i = 0; i < 3; i++) {
-    const rx = x0 + i * (UPGRADE_CARDS.w + UPGRADE_CARDS.gap);
-    if (x >= rx && x <= rx + UPGRADE_CARDS.w &&
-        y >= UPGRADE_CARDS.y && y <= UPGRADE_CARDS.y + UPGRADE_CARDS.h) return i;
-  }
-  return -1;
-}
-
-export function visibleThreats(world) {
-  return world.enemies.filter(enemy => !enemy.dead).length +
-    (world.boss ? 1 : 0) + world.telegraphs.length;
-}
-
-export function stepWorld(world, dt, input) {
-  world.events = [];
-  if (world.phase === 'title' || world.phase === 'over') return;
-
-  if (world.phase === 'upgrade') {
-    const hover = upgradeCardAt(world, input.aimX, input.aimY);
-    if (hover >= 0) world.draftHover = hover;
-    if (input.choose >= 0) applyUpgradeChoice(world, input.choose);
-    else if (input.clicked) {
-      const index = upgradeCardAt(world, input.clickX, input.clickY);
-      if (index >= 0) applyUpgradeChoice(world, index);
-    }
-    return;
-  }
-
-  world.time += dt;
-  if (world.banner) {
-    world.banner.t -= dt;
-    if (world.banner.t <= 0) world.banner = null;
-  }
-  world.comboTimer -= dt;
-  if (world.comboTimer <= 0) {
-    world.combo = 0;
-    world.multiplier = 1;
-  }
-
-  const stats = derivePlayerStats(world);
-  const p = world.player;
-  p.angle = Math.atan2(input.aimY - p.y, input.aimX - p.x);
-  const moveLen = Math.hypot(input.moveX, input.moveY);
-  const scale = moveLen > 1 ? 1 / moveLen : 1;
-  const mx = moveLen > 0 ? input.moveX * scale : 0;
-  const my = moveLen > 0 ? input.moveY * scale : 0;
-
-  p.dashCooldown -= dt;
-  p.invulnFor -= dt;
-  if (input.dash && p.dashCooldown <= 0 && p.dashTimer <= 0) {
-    let dx, dy;
-    if (moveLen > 0.1) {
-      const len = Math.hypot(mx, my);
-      dx = mx / len;
-      dy = my / len;
-    } else {
-      dx = Math.cos(p.angle);
-      dy = Math.sin(p.angle);
-    }
-    p.dashDx = dx;
-    p.dashDy = dy;
-    p.dashTimer = PLAYER.dashTime;
-    p.dashCooldown = stats.dashCooldown;
-    p.invulnFor = Math.max(p.invulnFor, PLAYER.dashInvuln);
-    p.dashId++;
-    world.events.push({ type: EVENTS.dash, x: p.x, y: p.y, dx, dy });
-  }
-
-  if (p.dashTimer > 0) {
-    p.vx = p.dashDx * PLAYER.dashSpeed;
-    p.vy = p.dashDy * PLAYER.dashSpeed;
-    p.dashTimer -= dt;
-  } else {
-    p.vx = mx * stats.speed;
-    p.vy = my * stats.speed;
-  }
-  p.x = clamp(p.x + p.vx * dt, ARENA.left + p.radius, ARENA.right - p.radius);
-  p.y = clamp(p.y + p.vy * dt, ARENA.top + p.radius, ARENA.bottom - p.radius);
-
-  p.fireTimer -= dt;
-  if (input.firing && p.fireTimer <= 0) {
-    p.fireTimer = 1 / stats.fireRate;
-    for (let i = 0; i < stats.bulletCount; i++) {
-      const angle = p.angle + (i - (stats.bulletCount - 1) / 2) * 0.07;
-      const vx = Math.cos(angle), vy = Math.sin(angle);
-      world.bullets.push({
-        id: world.nextId++, x: p.x + vx * 18, y: p.y + vy * 18,
-        vx: vx * PLAYER.bulletSpeed, vy: vy * PLAYER.bulletSpeed,
-        radius: PLAYER.bulletRadius, pierce: stats.pierce,
-        hitIds: [], damage: stats.damage, life: 1.5, dead: false,
-      });
-    }
-    world.stats.shotsFired += stats.bulletCount;
-    world.events.push({ type: EVENTS.shoot, x: p.x, y: p.y, angle: p.angle });
-  }
-
-  if (world.spawnBudget > 0) {
-    world.spawnTimer -= dt;
-    if (world.spawnTimer <= 0 && visibleThreats(world) < maxAlive(world.wave)) {
-      spawnEvent(world);
-      world.spawnTimer = spawnInterval(world.wave) * world.rng.range(0.7, 1.3);
-    }
-  }
-
-  for (const telegraph of world.telegraphs) {
-    telegraph.t -= dt;
-    if (telegraph.t <= 0) {
-      world.enemies.push(createEnemy(telegraph.kind, telegraph.x, telegraph.y, world));
-      telegraph.done = true;
-    }
-  }
-  world.telegraphs = world.telegraphs.filter(telegraph => !telegraph.done);
-
-  stepBoss(world, dt);
-  for (const enemy of world.enemies) {
-    if (!enemy.dead) stepEnemy(world, enemy, dt);
-  }
-  stepCombat(world, dt, input);
-  checkWaveClear(world);
-}
-
-function spawnEvent(world) {
-  const { rng, wave } = world;
-  if (rng.chance(formationChance(wave)) && world.spawnBudget >= 5) {
-    const pattern = rng.int(0, 2);
-    const p = world.player;
-    if (pattern === 0) {
-      for (let k = 0; k < 6; k++) {
-        if (world.spawnBudget < ENEMY_KINDS.stinger.cost) break;
-        const angle = k * Math.PI / 3 + rng.range(0, 1);
-        const x = clamp(p.x + Math.cos(angle) * 330, ARENA.left + 30, ARENA.right - 30);
-        const y = clamp(p.y + Math.sin(angle) * 330, ARENA.top + 30, ARENA.bottom - 30);
-        if (!addTelegraph(world, 'stinger', x, y)) break;
-      }
-    } else if (pattern === 1) {
-      for (let k = 0; k < 5; k++) {
-        if (world.spawnBudget < ENEMY_KINDS.weaver.cost) break;
-        const x = clamp(
-          (ARENA.left + ARENA.right) / 2 + (k - 2) * 110 + rng.range(-20, 20),
-          ARENA.left + 30, ARENA.right - 30,
-        );
-        if (!addTelegraph(world, 'weaver', x, ARENA.top + 46)) break;
-      }
-    } else if (addTelegraph(world, 'rammer', ARENA.left + 40, p.y)) {
-      addTelegraph(world, 'rammer', ARENA.right - 40, p.y);
-    }
-    return;
-  }
-
-  let kind = rng.pickWeighted(enemyWeights(wave));
-  if (ENEMY_KINDS[kind].cost > world.spawnBudget) kind = 'stinger';
-  const point = edgePoint(world);
-  addTelegraph(world, kind, point.x, point.y);
-}
-
-function addTelegraph(world, kind, x, y) {
-  const cost = ENEMY_KINDS[kind].cost;
-  if (world.spawnBudget < cost) return false;
-  world.telegraphs.push({ kind, x, y, t: 0.55, done: false });
-  world.spawnBudget -= cost;
-  world.events.push({ type: EVENTS.spawnTelegraph, x, y, kind });
+  startWave(world, world.wave + 1);
   return true;
 }
 
-function edgePoint(world) {
-  const { rng } = world;
-  const p = world.player;
-  const left = ARENA.left + 26, right = ARENA.right - 26;
-  const top = ARENA.top + 26, bottom = ARENA.bottom - 26;
-  for (let i = 0; i < 8; i++) {
-    let x, y;
-    switch (rng.int(0, 3)) {
-      case 0: x = rng.range(left, right); y = top; break;
-      case 1: x = right; y = rng.range(top, bottom); break;
-      case 2: x = rng.range(left, right); y = bottom; break;
-      default: x = left; y = rng.range(top, bottom); break;
-    }
-    if (Math.hypot(x - p.x, y - p.y) >= 240) return { x, y };
+function finishWave(world) {
+  world.waveActive = false;
+  world.stats.wavesCleared += 1;
+  let bonus = SCORE.waveClear;
+  if (!world.waveHitTaken) bonus += SCORE.noHitWave;
+  const points = addScore(world, bonus);
+  emit(world, { type: EVENTS.waveClear, points, wave: world.wave });
+  world.draft = rollDraft(world);
+  world.draftHover = 0;
+  world.phase = 'upgrade';
+  setBanner(world, `WAVE ${world.wave} CLEAR`, world.waveHitTaken ? '' : 'NO-HIT BONUS');
+}
+
+function waveCleared(world) {
+  if (!world.waveActive) return false;
+  if (world.budgetLeft > 0) return false;
+  if (world.telegraphs.length > 0) return false;
+  if (world.enemies.some((enemy) => !enemy.dead)) return false;
+  if (world.boss && !world.boss.dead) return false;
+  return true;
+}
+
+function cleanupDead(world) {
+  world.enemies = world.enemies.filter((enemy) => !enemy.dead);
+  world.bullets = world.bullets.filter((bullet) => !bullet.dead);
+  world.enemyBullets = world.enemyBullets.filter((bullet) => !bullet.dead);
+  world.gems = world.gems.filter((gem) => !gem.dead);
+  world.mines = world.mines.filter((mine) => !mine.dead);
+  if (world.boss && world.boss.dead) world.boss = null;
+}
+
+function stepUpgradePhase(world, dt, input) {
+  stepBanner(world, dt);
+  const stats = computeStats(world);
+  stepGems(world, dt, stats);
+  cleanupDead(world);
+
+  const hover = upgradeCardAt(world, input.aimX ?? -1, input.aimY ?? -1);
+  if (hover >= 0) world.draftHover = hover;
+
+  if (typeof input.choose === 'number' && input.choose >= 0 && input.choose < world.draft.length) {
+    applyUpgrade(world, input.choose);
+    return;
   }
-  const midX = (ARENA.left + ARENA.right) / 2;
-  const midY = (ARENA.top + ARENA.bottom) / 2;
-  return {
-    x: p.x < midX ? right : left,
-    y: p.y < midY ? bottom : top,
-  };
+  if (input.clicked) {
+    const picked = upgradeCardAt(world, input.clickX ?? -1, input.clickY ?? -1);
+    if (picked >= 0) applyUpgrade(world, picked);
+  }
+}
+
+function stepPlaying(world, dt, input) {
+  const stats = computeStats(world);
+  stepBanner(world, dt);
+  decayCombo(world, dt, stats);
+
+  stepPlayer(world, dt, input, stats);
+  if (input.bomb) tryBomb(world, stats);
+  tryFire(world, input, stats);
+
+  stepSpawning(world, dt);
+  for (const enemy of world.enemies) stepEnemy(world, enemy, dt);
+  stepBoss(world, dt);
+
+  stepBullets(world, dt, stats);
+  stepDashThrough(world, stats);
+  stepEnemyBullets(world, dt, stats);
+  stepContact(world);
+  stepMines(world, dt);
+  stepGems(world, dt, stats);
+
+  cleanupDead(world);
+
+  if (world.phase === 'playing' && waveCleared(world)) {
+    finishWave(world);
+  }
+}
+
+// One fixed step. Events are rebuilt per step so the effects and audio
+// layers can consume exactly what this step produced.
+export function stepWorld(world, dt, input = {}) {
+  world.events = [];
+  const step = Number.isFinite(dt) ? Math.max(0, Math.min(dt, 0.05)) : 0;
+  world.time += step;
+
+  if (world.phase === 'title' || world.phase === 'over') {
+    stepBanner(world, step);
+    return world;
+  }
+  if (world.phase === 'paused') return world;
+  if (world.phase === 'upgrade') {
+    stepUpgradePhase(world, step, input);
+    return world;
+  }
+  if (world.phase === 'playing') {
+    stepPlaying(world, step, input);
+  }
+  return world;
 }
