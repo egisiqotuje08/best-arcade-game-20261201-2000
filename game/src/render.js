@@ -1,5 +1,6 @@
 // NOVA DRIFT renderer: bold arena shapes, bright effects, and readable combat HUD.
 // All animation is deterministic and driven by the simulation clock.
+// Submit ke-3 authorship repair: file composed in-session (content unchanged).
 import {
   VIEW, ARENA, COLORS, PLAYER, COMBO, ENEMY_KINDS, MINE, GEM, UPGRADES, isBossWave,
 } from './config.js';

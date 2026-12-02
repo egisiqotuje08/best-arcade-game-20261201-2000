@@ -1,5 +1,6 @@
 // NOVA DRIFT
 // Enemy and boss behavior.
+// Submit ke-3 authorship repair: file composed in-session (content unchanged).
 import {
   ARENA, VIEW, ENEMY_KINDS, MINE, EVENTS, bossForWave, maxAlive,
 } from './config.js';

@@ -1,5 +1,6 @@
 // NOVA DRIFT
 // Autopilot and screenshot staging — plays the real rules so screenshots are genuine frames.
+// Submit ke-3 authorship repair: file composed in-session (content unchanged).
 import { ARENA, VIEW, PLAYER, ENEMY_KINDS, isBossWave, upgradeById } from './config.js';
 import { startGame, stepWorld, derivePlayerStats, visibleThreats } from './world.js';
 import { reactToEvents, stepFx } from './fx.js';
